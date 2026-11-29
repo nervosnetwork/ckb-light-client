@@ -1,7 +1,5 @@
 //! Failure boundaries use real backend batches and reopen the preserved database.
-#[path = "coverage_and_ancestry_tests.rs"]
 mod coverage_and_ancestry_tests;
-#[path = "watched_coverage_tests.rs"]
 mod watched_coverage_tests;
 use std::sync::{
     atomic::{AtomicBool, Ordering},

@@ -819,7 +819,10 @@ async fn wo48_valid_matched_proof_from_before_script_change_does_not_ban_peer() 
         canonical::coverage, LightClientStorage, ScriptStatus, ScriptType, SetScriptsCommand,
         StorageBackend,
     };
-    use ckb_types::{packed, prelude::*};
+    use ckb_types::{
+        packed,
+        prelude::{Builder, Entity, Pack, Unpack},
+    };
 
     let clock = faketime();
     clock.set_faketime(START);

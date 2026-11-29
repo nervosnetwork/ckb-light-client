@@ -176,8 +176,9 @@ fn concurrent_database_snapshots_never_mix_tip_and_recent_window() {
 
 #[test]
 fn backend_multikey_snapshot_preserves_batch_generation_order_and_missing_entries() {
-    use ckb_light_client_lib::storage::{BatchWriter, StorageBackend};
     use std::sync::{Arc, Barrier};
+
+    use ckb_light_client_lib::storage::{BatchWriter, StorageBackend};
     let directory = tempfile::tempdir().unwrap();
     let storage = Storage::new(directory.path());
     let keys = vec![vec![250, 1], vec![250, 2], vec![250, 3], vec![250, 1]];

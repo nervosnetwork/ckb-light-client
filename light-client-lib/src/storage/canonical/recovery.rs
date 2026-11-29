@@ -22,7 +22,6 @@ const REPAIR: &str = "INDEX_REPAIR_V2";
 pub(super) const ACCEPT: &str = "CHAIN_ACCEPT_V2";
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-#[path = "recovery_tests.rs"]
 mod tests;
 
 #[derive(Serialize, Deserialize)]

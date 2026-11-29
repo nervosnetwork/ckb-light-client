@@ -2698,11 +2698,21 @@ mod recovery_tests;
 #[path = "peers/missing_tests.rs"]
 mod missing_tests;
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod replacement_work_binding_tests {
-    use super::*;
-    use crate::tests::{prelude::*, utils::MockChain};
-    use ckb_types::U256;
+    use super::{
+        AuthenticatedRollbackBoundary, Byte32, LastState, ProveRequest, VerifiedReplacementWork,
+    };
+    use crate::tests::{
+        prelude::{ChainExt, RunningChainExt, SnapshotExt},
+        utils::MockChain,
+    };
+    use ckb_types::{
+        packed,
+        prelude::{Builder, Entity, Pack},
+        utilities::merkle_mountain_range::VerifiableHeader,
+        U256,
+    };
 
     #[test]
     fn verified_replacement_work_is_bound_to_the_candidate_and_exact_request() {

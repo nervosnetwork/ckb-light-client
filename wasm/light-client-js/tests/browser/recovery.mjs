@@ -7,7 +7,7 @@ const meta=name=>[224,...new TextEncoder().encode(name)];
 const equal=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
 let client,database,script,baseline,networkSpec=null;
 const nativeWorker=Worker,nativeBlob=Blob;
-let workers=[],armed=null,checkpointResolve,interruptionMode='commit';
+let workers=[],armed=null,checkpoint_resolve,interruption_mode='commit';
 // Commit mode pauses after the durable transaction, before its success reply.
 // Abort mode pauses at the first aborted request before its error can reach the
 // client worker; termination then finishes the abort. Subsequent readonly checks
@@ -28,10 +28,10 @@ IDBObjectStore.prototype.put=function(value,key){
 }; }
 `;
 globalThis.Blob=class extends nativeBlob {
- constructor(parts,options){super(armed&&options?.type?.includes('javascript')?[hook.replaceAll('__WO29_PHASE__',JSON.stringify(armed)).replaceAll('__WO29_MODE__',JSON.stringify(interruptionMode)),...parts]:parts,options);}
+ constructor(parts,options){super(armed&&options?.type?.includes('javascript')?[hook.replaceAll('__WO29_PHASE__',JSON.stringify(armed)).replaceAll('__WO29_MODE__',JSON.stringify(interruption_mode)),...parts]:parts,options);}
 };
 globalThis.Worker=class extends nativeWorker {
- constructor(...args){super(...args);workers.push(this);this.addEventListener('message',e=>{if(e.data?.__wo29Checkpoint)checkpointResolve?.(e.data.__wo29Checkpoint);});}
+ constructor(...args){super(...args);workers.push(this);this.addEventListener('message',e=>{if(e.data?.__wo29Checkpoint)checkpoint_resolve?.(e.data.__wo29Checkpoint);});}
 };
 const config=()=>`chain = "testnet"
 [store]
@@ -130,10 +130,10 @@ try{
  await seed('registration');
  armed='INDEX_REGISTRATION_V2';
  await start();
- const checkpoint=new Promise((resolve,reject)=>{checkpointResolve=resolve;setTimeout(()=>reject(Error('durable registration checkpoint not reached')),15000);});
+ const checkpoint=new Promise((resolve,reject)=>{checkpoint_resolve=resolve;setTimeout(()=>reject(Error('durable registration checkpoint not reached')),15000);});
  const pending=client.setScripts([{script,scriptType:'lock',blockNumber:0n}],LightClientSetScriptsCommand.All);pending.catch(()=>{});
  check(await checkpoint==='INDEX_REGISTRATION_V2','real registration journal transaction committed before interruption');
- for(const worker of workers)worker.terminate();client=null;workers=[];armed=null;checkpointResolve=null;
+ for(const worker of workers)worker.terminate();client=null;workers=[];armed=null;checkpoint_resolve=null;
  check((await raw('INDEX_WRITING_V1'))?.[0]===2,'terminated workers leave registration fence persisted');
  check((await raw('INDEX_REGISTRATION_V2'))?.length>0,'terminated workers leave actual registration intent persisted');
  await start();check(equal(await snapshot(),baseline),'startup replays interrupted registration without changing historical UTXOs/history');await stop();
@@ -170,11 +170,11 @@ try{
  for(const mode of ['abort','commit']){
   await importPositional(mode,positionalFixture.positional_legacy_rows);
   const primaryBefore=(await rows()).filter(r=>[0,160,192].includes(r.key[0]));
-  armed='MATCHED_BLOCKS';interruptionMode=mode;
-  const reached=new Promise((resolve,reject)=>{checkpointResolve=resolve;setTimeout(()=>reject(Error('positional transaction checkpoint missing')),15000);});
+  armed='MATCHED_BLOCKS';interruption_mode=mode;
+  const reached=new Promise((resolve,reject)=>{checkpoint_resolve=resolve;setTimeout(()=>reject(Error('positional transaction checkpoint missing')),15000);});
   const starting=start();starting.catch(()=>{});
   check(await reached==='MATCHED_BLOCKS',`${mode}: actual IndexedDB positional transaction boundary reached`);
-  for(const worker of workers)worker.terminate();client=null;workers=[];armed=null;checkpointResolve=null;interruptionMode='commit';
+  for(const worker of workers)worker.terminate();client=null;workers=[];armed=null;checkpoint_resolve=null;interruption_mode='commit';
   check(repairTargets(await raw('INDEX_REPAIR_V2')).includes(2),`${mode}: original coverage target survives interrupted refilter write`);
   const expectedMin=mode==='abort'?2:0;
   check((await raw('MIN_FILTERED_NUMBER'))?.[0]===expectedMin,`${mode}: range and cursor transaction has atomic outcome`);
@@ -220,10 +220,10 @@ try{
  const rollbackPrimary=rollbackFixture.rows.filter(row=>[0,160,192].includes(row.key[0]));
  check((await raw('CHAIN_ACCEPT_V2'))?.length>0,'real exported rollback intent is present');
  armed='CHAIN_CONTEXT_V1';
- const rollbackCheckpoint=new Promise((resolve,reject)=>{checkpointResolve=resolve;setTimeout(()=>reject(Error('accepted rollback checkpoint not reached')),30000);});
+ const rollbackCheckpoint=new Promise((resolve,reject)=>{checkpoint_resolve=resolve;setTimeout(()=>reject(Error('accepted rollback checkpoint not reached')),30000);});
  const pendingStart=start();pendingStart.catch(()=>{});
  check(await rollbackCheckpoint==='CHAIN_CONTEXT_V1','browser accepted-state/window/context batch commits before worker termination');
- for(const worker of workers)worker.terminate();client=null;workers=[];armed=null;checkpointResolve=null;
+ for(const worker of workers)worker.terminate();client=null;workers=[];armed=null;checkpoint_resolve=null;
  check(equal((await raw('LAST_STATE')).slice(32),rollbackFixture.candidate_tip),'interrupted browser rollback stores the exact journal candidate');
  check(await raw('CHAIN_ACCEPT_V2')===undefined && await raw('CHAIN_TRANSITION_V1')===undefined,'accepted tip and both rollback markers finish atomically');
  check((await raw('INDEX_REPAIR_V2'))?.length>0,'higher saved coverage target survives accepted rollback');
@@ -272,10 +272,10 @@ try{
   check(!!(await raw('CHAIN_TRANSITION_V1'))===committed,`${mode}: transition fence is coupled with shortened targets`);
   if(committed){
    armed='CHAIN_CONTEXT_V1';
-   const reached=new Promise((resolve,reject)=>{checkpointResolve=resolve;setTimeout(()=>reject(Error('shorter acceptance replay checkpoint missing')),30000);});
+   const reached=new Promise((resolve,reject)=>{checkpoint_resolve=resolve;setTimeout(()=>reject(Error('shorter acceptance replay checkpoint missing')),30000);});
    const starting=start();starting.catch(()=>{});
    check(await reached==='CHAIN_CONTEXT_V1','shorter intent replay commits accepted state before worker interruption');
-   for(const worker of workers)worker.terminate();client=null;workers=[];armed=null;checkpointResolve=null;
+   for(const worker of workers)worker.terminate();client=null;workers=[];armed=null;checkpoint_resolve=null;
    check(equal((await raw('LAST_STATE')).slice(32),fixture.expected_tip),'shorter candidate remains accepted across real worker termination');
    check(await raw('CHAIN_ACCEPT_V2')===undefined && await raw('CHAIN_TRANSITION_V1')===undefined,'shorter replay removes both acceptance markers with accepted context');
   }

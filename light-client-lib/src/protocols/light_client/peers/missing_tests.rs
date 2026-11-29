@@ -318,9 +318,10 @@ async fn stale_and_malformed_misses_do_not_remove_range() {
 
 #[tokio::test]
 async fn nonexistent_filter_hash_rechecks_and_recovers_after_reopen() {
+    use ckb_types::utilities::{build_filter_data, calc_filter_hash, FilterDataProvider};
+
     use crate::service::{LightClientService, SearchKey};
     use crate::storage::{ScriptStatus, ScriptType, SetScriptsCommand};
-    use ckb_types::utilities::{build_filter_data, calc_filter_hash, FilterDataProvider};
     struct NoInputs;
     impl FilterDataProvider for NoInputs {
         fn cell(&self, _: &packed::OutPoint) -> Option<packed::CellOutput> {
@@ -531,8 +532,6 @@ async fn nonexistent_filter_hash_rechecks_and_recovers_after_reopen() {
 /// swapped. The watched creator belongs to height 1; height 2 is unrelated.
 #[tokio::test]
 async fn completed_filter_range_must_bind_each_match_to_its_actual_height() {
-    use crate::service::{LightClientService, SearchKey};
-    use crate::storage::{ScriptStatus, ScriptType, SetScriptsCommand};
     use ckb_merkle_mountain_range::{leaf_index_to_pos, util::MemMMR};
     use ckb_types::{
         core,
@@ -542,6 +541,9 @@ async fn completed_filter_range_must_bind_each_match_to_its_actual_height() {
         },
         U256,
     };
+
+    use crate::service::{LightClientService, SearchKey};
+    use crate::storage::{ScriptStatus, ScriptType, SetScriptsCommand};
     struct NoInputs;
     impl FilterDataProvider for NoInputs {
         fn cell(&self, _: &packed::OutPoint) -> Option<packed::CellOutput> {
@@ -867,8 +869,6 @@ async fn pending_positional_fork_recovers_through_filter_proof_and_sync(
     old_two: &ckb_types::core::BlockView,
     baseline: u64,
 ) {
-    use crate::service::{LightClientService, SearchKey};
-    use crate::storage::{ScriptStatus, ScriptType, SetScriptsCommand};
     use ckb_merkle_mountain_range::{leaf_index_to_pos, util::MemMMR};
     use ckb_types::{
         core,
@@ -878,6 +878,9 @@ async fn pending_positional_fork_recovers_through_filter_proof_and_sync(
         },
         U256,
     };
+
+    use crate::service::{LightClientService, SearchKey};
+    use crate::storage::{ScriptStatus, ScriptType, SetScriptsCommand};
     struct Cells(packed::Transaction);
     impl FilterDataProvider for Cells {
         fn cell(&self, point: &packed::OutPoint) -> Option<packed::CellOutput> {
