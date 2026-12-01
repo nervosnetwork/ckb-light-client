@@ -163,6 +163,17 @@ impl StorageBackend for Storage {
         self.db.delete(key).map_err(Into::into)
     }
 
+    fn delete_prefix(&self, prefix: &[u8]) -> Result<()> {
+        if let Some(upper) = super::super::backend::prefix_upper_bound(prefix) {
+            let mut wb = WriteBatch::default();
+            wb.delete_range(prefix, &upper)?;
+            self.db.write(&wb)?;
+            Ok(())
+        } else {
+            super::super::backend::delete_prefix_paged(self, prefix)
+        }
+    }
+
     fn batch(&self) -> Self::Batch {
         Storage::batch(self)
     }

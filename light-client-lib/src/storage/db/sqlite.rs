@@ -164,31 +164,36 @@ impl StorageBackend for Storage {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let mut upper = prefix.clone();
-        while let Some(last) = upper.pop() {
-            if last != u8::MAX {
-                upper.push(last + 1);
-                break;
-            }
-        }
         let conn = self
             .conn
             .lock()
             .map_err(|_| crate::error::Error::runtime("poisoned database lock"))?;
-        let mut statement = conn.prepare(
-            "SELECT key, value FROM kv_store WHERE key >= ? AND key < ? ORDER BY key ASC LIMIT ?",
-        )?;
-        let rows = statement.query_map(
-            rusqlite::params![prefix, upper, i64::try_from(limit).unwrap_or(i64::MAX)],
-            |row| {
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        if let Some(upper) = super::super::backend::prefix_upper_bound(&prefix) {
+            let mut statement = conn.prepare(
+                "SELECT key, value FROM kv_store WHERE key >= ? AND key < ? ORDER BY key ASC LIMIT ?",
+            )?;
+            let rows = statement.query_map(rusqlite::params![prefix, upper, limit_i64], |row| {
                 Ok(KVPair {
                     key: row.get(0)?,
                     value: row.get(1)?,
                 })
-            },
-        )?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(Into::into)
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(Into::into)
+        } else {
+            let mut statement = conn.prepare(
+                "SELECT key, value FROM kv_store WHERE key >= ? ORDER BY key ASC LIMIT ?",
+            )?;
+            let rows = statement.query_map(rusqlite::params![prefix, limit_i64], |row| {
+                Ok(KVPair {
+                    key: row.get(0)?,
+                    value: row.get(1)?,
+                })
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(Into::into)
+        }
     }
 
     fn get_many(&self, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
@@ -280,6 +285,25 @@ impl StorageBackend for Storage {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM kv_store WHERE key = ?", rusqlite::params![key])
             .map_err(|e| crate::error::Error::runtime(format!("Failed to delete: {}", e)))?;
+        Ok(())
+    }
+
+    fn delete_prefix(&self, prefix: &[u8]) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| crate::error::Error::runtime("poisoned database lock"))?;
+        if let Some(upper) = super::super::backend::prefix_upper_bound(prefix) {
+            conn.execute(
+                "DELETE FROM kv_store WHERE key >= ? AND key < ?",
+                rusqlite::params![prefix, upper],
+            )?;
+        } else {
+            conn.execute(
+                "DELETE FROM kv_store WHERE key >= ?",
+                rusqlite::params![prefix],
+            )?;
+        }
         Ok(())
     }
 
