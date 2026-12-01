@@ -306,14 +306,7 @@ impl LightClientProtocol {
     fn check_verifiable_header(&self, verifiable_header: &VerifiableHeader) -> Result<(), Status> {
         let header = verifiable_header.header();
         // Check PoW
-        if !self.consensus.pow_engine().verify(&header.data()) {
-            let errmsg = format!(
-                "failed to verify nonce for block#{}, hash: {:#x}",
-                header.number(),
-                header.hash()
-            );
-            return Err(StatusCode::InvalidNonce.with_context(errmsg));
-        }
+        self.check_header_pow(header)?;
         // Check Chain Root
         if !verifiable_header.patched_is_valid(self.mmr_activated_epoch()) {
             let errmsg = format!(
@@ -654,13 +647,13 @@ impl LightClientProtocol {
         self.mmr_activated_epoch
     }
 
-    pub(crate) fn check_pow_for_headers<'a, T: Iterator<Item = &'a HeaderView>>(
-        &self,
-        headers: T,
-    ) -> Result<(), Status> {
-        let pow_engine = self.consensus.pow_engine();
-        for header in headers {
-            if !pow_engine.verify(&header.data()) {
+    fn check_header_pow(&self, header: &HeaderView) -> Result<(), Status> {
+        if header.is_genesis() {
+            // Testnet and mainnet genesis headers are configured by consensus
+            // rather than mined with the active PoW engine; accept only the
+            // exact trusted genesis header and reject forged block#0 headers.
+            if header.data().as_slice() != self.consensus.genesis_block().header().data().as_slice()
+            {
                 let errmsg = format!(
                     "failed to verify nonce for block#{}, hash: {:#x}",
                     header.number(),
@@ -668,6 +661,25 @@ impl LightClientProtocol {
                 );
                 return Err(StatusCode::InvalidNonce.with_context(errmsg));
             }
+            return Ok(());
+        }
+        if !self.consensus.pow_engine().verify(&header.data()) {
+            let errmsg = format!(
+                "failed to verify nonce for block#{}, hash: {:#x}",
+                header.number(),
+                header.hash()
+            );
+            return Err(StatusCode::InvalidNonce.with_context(errmsg));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_pow_for_headers<'a, T: Iterator<Item = &'a HeaderView>>(
+        &self,
+        headers: T,
+    ) -> Result<(), Status> {
+        for header in headers {
+            self.check_header_pow(header)?;
         }
         Ok(())
     }
