@@ -31,6 +31,55 @@ pub trait BatchWriter {
     fn commit(self) -> Result<()>;
 }
 
+/// Compute the exclusive upper bound for keys starting with `prefix`.
+/// Returns `None` when `prefix` is empty or consists solely of `0xFF` bytes.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut upper = prefix.to_vec();
+    while let Some(last) = upper.pop() {
+        if last != u8::MAX {
+            upper.push(last + 1);
+            return Some(upper);
+        }
+    }
+    None
+}
+
+/// Delete every row matching `prefix` in bounded pages while advancing an
+/// in-memory cursor so repeated iterations do not rescan deleted keys.
+pub(crate) fn delete_prefix_paged<S: StorageBackend + ?Sized>(
+    storage: &S,
+    prefix: &[u8],
+) -> Result<()> {
+    const PAGE_SIZE: usize = 1024;
+    let mut cursor: Option<Vec<u8>> = None;
+    loop {
+        let start = match cursor.take() {
+            Some(last_key) => IteratorStart::After(last_key),
+            None => IteratorStart::From(prefix.to_vec()),
+        };
+        let select = prefix.to_vec();
+        let rows = storage.try_collect_iterator(
+            start,
+            IteratorDirection::Forward,
+            Box::new(move |key| key.starts_with(&select)),
+            Box::new(|_, _| Some(Vec::new())),
+            PAGE_SIZE,
+        )?;
+        if rows.is_empty() {
+            break;
+        }
+        let last_key = rows.last().map(|row| row.key.clone());
+        let mut batch = storage.batch();
+        for row in rows {
+            batch.delete(&row.key);
+        }
+        batch.commit()?;
+        cursor = last_key;
+    }
+    Ok(())
+}
+
 /// Low-level storage backend trait
 ///
 /// This trait defines the minimal set of operations that each storage backend
@@ -77,6 +126,15 @@ pub trait StorageBackend: Send + Sync {
             Box::new(|_, value| Some(value.to_vec())),
             limit,
         )
+    }
+
+    /// Delete every row whose key starts with `prefix`.
+    ///
+    /// Backends with native range-delete support should override this to avoid
+    /// writing point tombstones for every key. The default deletes in bounded
+    /// pages while advancing an in-memory cursor so cleanup stays O(N).
+    fn delete_prefix(&self, prefix: &[u8]) -> Result<()> {
+        delete_prefix_paged(self, prefix)
     }
 
     // ========== Iterator operations ==========

@@ -381,9 +381,8 @@ fn initialize_repair<S: LightClientStorage + ?Sized>(
     batch.put(&meta(CONTEXT), tip.calc_header_hash().as_slice());
     batch.put(&meta(REPAIR), &encode(&repair)?);
     batch.commit()?;
-    // The durable fence survives each bounded deletion batch. Deleted keys are
-    // the progress record: restart scans the first remaining keys, so no cursor
-    // or non-atomic phase advancement can skip a row.
+    // The durable fence survives each prefix deletion. On restart before
+    // `repair.initialized = true`, re-deleting any prefix is idempotent.
     // Only derived rows and untrusted provenance are rebuilt. Keep every primary
     // transaction/header/height cache and the complete watched script keys.
     for prefix in [
@@ -395,17 +394,7 @@ fn initialize_repair<S: LightClientStorage + ?Sized>(
         meta(MEMBERS),
         meta(super::super::MATCHED_FILTER_BLOCKS_KEY),
     ] {
-        loop {
-            let rows = scan_page(storage, prefix.clone(), 1024)?;
-            if rows.is_empty() {
-                break;
-            }
-            let mut batch = storage.batch();
-            for row in rows {
-                batch.delete(&row.key);
-            }
-            batch.commit()?;
-        }
+        storage.delete_prefix(&prefix)?;
     }
     let mut batch = storage.batch();
     let genesis = storage.get_genesis_block();
