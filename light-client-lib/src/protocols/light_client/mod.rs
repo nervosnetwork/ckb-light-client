@@ -17,7 +17,7 @@ use ckb_network::{
 use ckb_types::{
     core::{BlockNumber, EpochNumber, HeaderView},
     packed,
-    prelude::*,
+    prelude::{Builder, Entity, IntoHeaderView, Pack, PackVec, Reader, Unpack},
     utilities::{compact_to_difficulty, merkle_mountain_range::VerifiableHeader},
     U256,
 };
@@ -303,19 +303,18 @@ impl LightClientProtocol {
         Ok(())
     }
 
-    fn check_verifiable_header(&self, verifiable_header: &VerifiableHeader) -> Result<(), Status> {
+    pub(crate) fn check_verifiable_header(
+        &self,
+        verifiable_header: &VerifiableHeader,
+    ) -> Result<(), Status> {
         let header = verifiable_header.header();
         // Check PoW
-        if !self.consensus.pow_engine().verify(&header.data()) {
-            let errmsg = format!(
-                "failed to verify nonce for block#{}, hash: {:#x}",
-                header.number(),
-                header.hash()
-            );
-            return Err(StatusCode::InvalidNonce.with_context(errmsg));
-        }
+        let pow_engine = self.consensus.pow_engine();
+        self.check_header_pow(header, |data| pow_engine.verify(data))?;
         // Check Chain Root
-        if !verifiable_header.patched_is_valid(self.mmr_activated_epoch()) {
+        if (header.is_genesis() && !verifiable_header.parent_chain_root().is_default())
+            || !verifiable_header.patched_is_valid(self.mmr_activated_epoch())
+        {
             let errmsg = format!(
                 "failed to verify chain root for block#{}, hash: {:#x}",
                 header.number(),
@@ -654,20 +653,43 @@ impl LightClientProtocol {
         self.mmr_activated_epoch
     }
 
+    fn check_header_pow<F>(&self, header: &HeaderView, verify_pow: F) -> Result<(), Status>
+    where
+        F: FnOnce(&packed::Header) -> bool,
+    {
+        if header.is_genesis() {
+            // Testnet and mainnet genesis headers are configured by consensus
+            // rather than mined with the active PoW engine; accept only the
+            // exact trusted genesis header and reject forged block#0 headers.
+            let genesis_header = self.consensus.genesis_block().header();
+            if header.data().as_slice() != genesis_header.data().as_slice() {
+                let errmsg = format!(
+                    "failed to verify genesis header for block#{}, hash: {:#x}",
+                    header.number(),
+                    header.hash()
+                );
+                return Err(StatusCode::InvalidNonce.with_context(errmsg));
+            }
+            return Ok(());
+        }
+        if !verify_pow(&header.data()) {
+            let errmsg = format!(
+                "failed to verify nonce for block#{}, hash: {:#x}",
+                header.number(),
+                header.hash()
+            );
+            return Err(StatusCode::InvalidNonce.with_context(errmsg));
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_pow_for_headers<'a, T: Iterator<Item = &'a HeaderView>>(
         &self,
         headers: T,
     ) -> Result<(), Status> {
         let pow_engine = self.consensus.pow_engine();
         for header in headers {
-            if !pow_engine.verify(&header.data()) {
-                let errmsg = format!(
-                    "failed to verify nonce for block#{}, hash: {:#x}",
-                    header.number(),
-                    header.hash()
-                );
-                return Err(StatusCode::InvalidNonce.with_context(errmsg));
-            }
+            self.check_header_pow(header, |data| pow_engine.verify(data))?;
         }
         Ok(())
     }

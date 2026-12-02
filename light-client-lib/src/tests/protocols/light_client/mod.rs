@@ -1,9 +1,13 @@
+use std::sync::Arc;
+
+use ckb_chain_spec::ChainSpec;
 use ckb_network::{bytes::Bytes, CKBProtocolHandler, PeerIndex, SupportProtocols};
+use ckb_resource::Resource;
 use ckb_systemtime::unix_time_as_millis;
 use ckb_types::{
     core::{BlockNumber, EpochNumberWithFraction, HeaderBuilder},
     packed,
-    prelude::*,
+    prelude::{Builder, Entity, Pack, PackVec, Unpack},
     utilities::{merkle_mountain_range::VerifiableHeader, DIFF_TWO},
     H256, U256,
 };
@@ -13,12 +17,12 @@ use crate::{
         light_client::constant::{
             GET_IDLE_BLOCKS_TOKEN, REFRESH_PEERS_DURATION, REFRESH_PEERS_TOKEN,
         },
-        PeerState, BAD_MESSAGE_BAN_TIME,
+        LightClientProtocol, PeerState, Peers, StatusCode, BAD_MESSAGE_BAN_TIME,
     },
     storage::LightClientStorage,
     tests::{
         prelude::*,
-        utils::{faketime, setup, MockChain, MockNetworkContext},
+        utils::{faketime, new_storage, setup, MockChain, MockNetworkContext},
     },
 };
 
@@ -829,6 +833,100 @@ async fn refresh_all_peers() {
                 peer_index,
                 get_last_state_message
             )]
+        );
+    }
+}
+
+#[test]
+fn genesis_header_pow_check_accepts_trusted_genesis_and_rejects_forged() {
+    for spec in ["specs/testnet.toml", "specs/mainnet.toml"] {
+        let chain_spec = ChainSpec::load_from(&Resource::bundled(spec.to_string()))
+            .expect("load bundled chain spec");
+        let consensus = chain_spec.build_consensus().expect("build consensus");
+        let genesis = consensus.genesis_block();
+        let genesis_header = genesis.header();
+
+        let (storage, _tmp) = new_storage("genesis-pow-check");
+        storage.init_genesis_block(genesis.data());
+        let peers = Arc::new(Peers::new(8, 2000, storage.get_last_check_point(), 10));
+        let protocol = LightClientProtocol::new(storage, peers, consensus);
+
+        assert!(
+            protocol
+                .check_pow_for_headers(std::iter::once(&genesis_header))
+                .is_ok(),
+            "{spec} genesis header must pass check_pow_for_headers"
+        );
+        assert_eq!(
+            genesis_header.extra_hash(),
+            packed::Byte32::zero(),
+            "{spec} genesis header has empty extra_hash"
+        );
+
+        let verifiable_genesis: VerifiableHeader = packed::VerifiableHeader::new_builder()
+            .header(genesis_header.data())
+            .build()
+            .into();
+        assert!(
+            protocol
+                .check_verifiable_header(&verifiable_genesis)
+                .is_ok(),
+            "{spec} trusted genesis with default parent_chain_root must pass"
+        );
+
+        let forged_chain_root: VerifiableHeader = packed::VerifiableHeader::new_builder()
+            .header(genesis_header.data())
+            .parent_chain_root(
+                packed::HeaderDigest::new_builder()
+                    .total_difficulty(U256::from(1u64).pack())
+                    .build(),
+            )
+            .build()
+            .into();
+        let err = protocol
+            .check_verifiable_header(&forged_chain_root)
+            .expect_err("trusted genesis with non-default parent_chain_root must fail");
+        assert_eq!(err.code(), StatusCode::InvalidChainRoot);
+
+        let forged_genesis = genesis_header
+            .as_advanced_builder()
+            .timestamp(genesis_header.timestamp() + 1)
+            .build();
+        let err = protocol
+            .check_pow_for_headers(std::iter::once(&forged_genesis))
+            .expect_err("forged block#0 must fail PoW verification");
+        assert_eq!(err.code(), StatusCode::InvalidNonce);
+        assert!(
+            err.to_string().contains("genesis header"),
+            "expected genesis header error context, got: {err}"
+        );
+        let verifiable_forged: VerifiableHeader = packed::VerifiableHeader::new_builder()
+            .header(forged_genesis.data())
+            .build()
+            .into();
+        let err = protocol
+            .check_verifiable_header(&verifiable_forged)
+            .expect_err("forged verifiable block#0 must fail PoW verification");
+        assert_eq!(err.code(), StatusCode::InvalidNonce);
+        assert!(
+            err.to_string().contains("genesis header"),
+            "expected genesis header error context, got: {err}"
+        );
+
+        // Non-genesis headers must still pass real EaglesongBlake2b PoW verification.
+        let unmined_block_1 = genesis_header
+            .as_advanced_builder()
+            .number(1u64)
+            .epoch(EpochNumberWithFraction::new(0, 1, 10))
+            .parent_hash(genesis_header.hash())
+            .build();
+        let err = protocol
+            .check_pow_for_headers(std::iter::once(&unmined_block_1))
+            .expect_err("unmined block#1 must fail real PoW verification");
+        assert_eq!(err.code(), StatusCode::InvalidNonce);
+        assert!(
+            err.to_string().contains("nonce"),
+            "expected nonce error context, got: {err}"
         );
     }
 }
