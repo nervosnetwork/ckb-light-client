@@ -7,7 +7,7 @@ use ckb_systemtime::unix_time_as_millis;
 use ckb_types::{
     core::{BlockNumber, EpochNumberWithFraction, HeaderBuilder},
     packed,
-    prelude::*,
+    prelude::{Builder, Entity, Pack, PackVec, Unpack},
     utilities::{merkle_mountain_range::VerifiableHeader, DIFF_TWO},
     H256, U256,
 };
@@ -896,6 +896,10 @@ fn genesis_header_pow_check_accepts_trusted_genesis_and_rejects_forged() {
             .check_pow_for_headers(std::iter::once(&forged_genesis))
             .expect_err("forged block#0 must fail PoW verification");
         assert_eq!(err.code(), StatusCode::InvalidNonce);
+        assert!(
+            err.to_string().contains("genesis header"),
+            "expected genesis header error context, got: {err}"
+        );
         let verifiable_forged: VerifiableHeader = packed::VerifiableHeader::new_builder()
             .header(forged_genesis.data())
             .build()
@@ -904,6 +908,10 @@ fn genesis_header_pow_check_accepts_trusted_genesis_and_rejects_forged() {
             .check_verifiable_header(&verifiable_forged)
             .expect_err("forged verifiable block#0 must fail PoW verification");
         assert_eq!(err.code(), StatusCode::InvalidNonce);
+        assert!(
+            err.to_string().contains("genesis header"),
+            "expected genesis header error context, got: {err}"
+        );
 
         // Non-genesis headers must still pass real EaglesongBlake2b PoW verification.
         let unmined_block_1 = genesis_header
@@ -916,5 +924,9 @@ fn genesis_header_pow_check_accepts_trusted_genesis_and_rejects_forged() {
             .check_pow_for_headers(std::iter::once(&unmined_block_1))
             .expect_err("unmined block#1 must fail real PoW verification");
         assert_eq!(err.code(), StatusCode::InvalidNonce);
+        assert!(
+            err.to_string().contains("nonce"),
+            "expected nonce error context, got: {err}"
+        );
     }
 }

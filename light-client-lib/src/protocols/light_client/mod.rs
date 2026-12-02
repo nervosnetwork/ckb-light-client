@@ -17,7 +17,7 @@ use ckb_network::{
 use ckb_types::{
     core::{BlockNumber, EpochNumber, HeaderView},
     packed,
-    prelude::*,
+    prelude::{Builder, Entity, IntoHeaderView, Pack, PackVec, Reader, Unpack},
     utilities::{compact_to_difficulty, merkle_mountain_range::VerifiableHeader},
     U256,
 };
@@ -657,16 +657,22 @@ impl LightClientProtocol {
     where
         F: FnOnce(&packed::Header) -> bool,
     {
-        let valid = if header.is_genesis() {
+        if header.is_genesis() {
             // Testnet and mainnet genesis headers are configured by consensus
             // rather than mined with the active PoW engine; accept only the
             // exact trusted genesis header and reject forged block#0 headers.
             let genesis_header = self.consensus.genesis_block().header();
-            header.data().as_slice() == genesis_header.data().as_slice()
-        } else {
-            verify_pow(&header.data())
-        };
-        if !valid {
+            if header.data().as_slice() != genesis_header.data().as_slice() {
+                let errmsg = format!(
+                    "failed to verify genesis header for block#{}, hash: {:#x}",
+                    header.number(),
+                    header.hash()
+                );
+                return Err(StatusCode::InvalidNonce.with_context(errmsg));
+            }
+            return Ok(());
+        }
+        if !verify_pow(&header.data()) {
             let errmsg = format!(
                 "failed to verify nonce for block#{}, hash: {:#x}",
                 header.number(),
