@@ -303,12 +303,18 @@ impl LightClientProtocol {
         Ok(())
     }
 
-    fn check_verifiable_header(&self, verifiable_header: &VerifiableHeader) -> Result<(), Status> {
+    pub(crate) fn check_verifiable_header(
+        &self,
+        verifiable_header: &VerifiableHeader,
+    ) -> Result<(), Status> {
         let header = verifiable_header.header();
         // Check PoW
-        self.check_header_pow(header)?;
+        let pow_engine = self.consensus.pow_engine();
+        self.check_header_pow(header, |data| pow_engine.verify(data))?;
         // Check Chain Root
-        if !verifiable_header.patched_is_valid(self.mmr_activated_epoch()) {
+        if (header.is_genesis() && !verifiable_header.parent_chain_root().is_default())
+            || !verifiable_header.patched_is_valid(self.mmr_activated_epoch())
+        {
             let errmsg = format!(
                 "failed to verify chain root for block#{}, hash: {:#x}",
                 header.number(),
@@ -647,23 +653,20 @@ impl LightClientProtocol {
         self.mmr_activated_epoch
     }
 
-    fn check_header_pow(&self, header: &HeaderView) -> Result<(), Status> {
-        if header.is_genesis() {
+    fn check_header_pow<F>(&self, header: &HeaderView, verify_pow: F) -> Result<(), Status>
+    where
+        F: FnOnce(&packed::Header) -> bool,
+    {
+        let valid = if header.is_genesis() {
             // Testnet and mainnet genesis headers are configured by consensus
             // rather than mined with the active PoW engine; accept only the
             // exact trusted genesis header and reject forged block#0 headers.
-            if header.data().as_slice() != self.consensus.genesis_block().header().data().as_slice()
-            {
-                let errmsg = format!(
-                    "failed to verify nonce for block#{}, hash: {:#x}",
-                    header.number(),
-                    header.hash()
-                );
-                return Err(StatusCode::InvalidNonce.with_context(errmsg));
-            }
-            return Ok(());
-        }
-        if !self.consensus.pow_engine().verify(&header.data()) {
+            let genesis_header = self.consensus.genesis_block().header();
+            header.data().as_slice() == genesis_header.data().as_slice()
+        } else {
+            verify_pow(&header.data())
+        };
+        if !valid {
             let errmsg = format!(
                 "failed to verify nonce for block#{}, hash: {:#x}",
                 header.number(),
@@ -678,8 +681,9 @@ impl LightClientProtocol {
         &self,
         headers: T,
     ) -> Result<(), Status> {
+        let pow_engine = self.consensus.pow_engine();
         for header in headers {
-            self.check_header_pow(header)?;
+            self.check_header_pow(header, |data| pow_engine.verify(data))?;
         }
         Ok(())
     }
