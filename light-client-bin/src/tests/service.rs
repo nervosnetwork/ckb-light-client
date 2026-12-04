@@ -1134,6 +1134,101 @@ fn get_cells_capacity_bug() {
 }
 
 #[test]
+fn script_len_range_excludes_upper_bound() {
+    let (storage, _tmp_dir) = new_storage("script_len_range_excludes_upper_bound");
+    let rpc = create_block_filter_rpc(storage.clone(), create_peers());
+
+    let lock_script = ScriptBuilder::default()
+        .code_hash(H256([1; 32]).pack())
+        .args(Bytes::from_static(b"lock").pack())
+        .build();
+    let type_script = ScriptBuilder::default()
+        .code_hash(H256([2; 32]).pack())
+        .args(Bytes::from_static(b"type").pack())
+        .build();
+    let tx = TransactionBuilder::default()
+        .output(
+            CellOutputBuilder::default()
+                .capacity(capacity_bytes!(1000).pack())
+                .lock(lock_script.clone())
+                .type_(Some(type_script.clone()).pack())
+                .build(),
+        )
+        .output(
+            CellOutputBuilder::default()
+                .capacity(capacity_bytes!(2000).pack())
+                .lock(lock_script.clone())
+                .build(),
+        )
+        .output_data(ckb_types::packed::Bytes::default())
+        .output_data(ckb_types::packed::Bytes::default())
+        .build();
+    let genesis = BlockBuilder::default()
+        .transaction(tx)
+        .header(HeaderBuilder::default().number(0).build())
+        .build();
+    storage.init_genesis_block(genesis.data());
+    storage.update_filter_scripts(
+        vec![
+            storage::ScriptStatus {
+                script: lock_script.clone(),
+                script_type: storage::ScriptType::Lock,
+                block_number: 0,
+            },
+            storage::ScriptStatus {
+                script: type_script.clone(),
+                script_type: storage::ScriptType::Type,
+                block_number: 0,
+            },
+        ],
+        Default::default(),
+    );
+
+    let check = |script: &Script, is_lock: bool, end: u64, indices: &[u32], capacity: u64| {
+        let search_key = || SearchKey {
+            script: script.clone().into(),
+            script_type: if is_lock {
+                ScriptType::Lock
+            } else {
+                ScriptType::Type
+            },
+            filter: Some(SearchKeyFilter {
+                script_len_range: Some([0.into(), end.into()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let cells = rpc
+            .get_cells(search_key(), Order::Asc, 10.into(), None)
+            .unwrap();
+        assert_eq!(
+            cells
+                .objects
+                .iter()
+                .map(|cell| cell.out_point.index.value())
+                .collect::<Vec<_>>(),
+            indices
+        );
+        assert_eq!(
+            rpc.get_cells_capacity(search_key())
+                .unwrap()
+                .capacity
+                .value(),
+            capacity * 100_000_000
+        );
+    };
+
+    let type_len = storage::extract_raw_data(&type_script).len() as u64;
+    let lock_len = storage::extract_raw_data(&lock_script).len() as u64;
+    check(&lock_script, true, type_len, &[1], 2000);
+    check(&lock_script, true, type_len + 1, &[0, 1], 3000);
+    check(&type_script, false, lock_len, &[], 0);
+    check(&type_script, false, lock_len + 1, &[0], 1000);
+    check(&lock_script, true, 0, &[], 0);
+    check(&lock_script, true, 1, &[1], 2000);
+}
+
+#[test]
 fn get_cells_after_rollback_bug() {
     let (storage, _tmp_dir) = new_storage("get_cells_after_rollback_bug");
     let rpc = create_block_filter_rpc(storage.clone(), create_peers());

@@ -178,6 +178,9 @@ impl Default for SearchKey {
 #[derive(Deserialize, Default, Serialize, Debug)]
 pub struct SearchKeyFilter {
     pub script: Option<Script>,
+    /// Half-open range [start, end) for the opposite script's raw length
+    /// (code hash, hash type, and args).
+    /// Use [0, 1) to match cells without a type script in a lock-script search.
     pub script_len_range: Option<[Uint64; 2]>,
     pub output_data_len_range: Option<[Uint64; 2]>,
     pub output_capacity_range: Option<[Uint64; 2]>,
