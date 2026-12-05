@@ -414,6 +414,61 @@ fn scan_values_share_a_snapshot_and_filter_callback_can_read_storage() {
     assert_eq!(storage.get(vec![250, 2]).unwrap(), Some(vec![2]));
 }
 
+#[test]
+fn large_scan_preserves_single_snapshot_and_stops_at_limit() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = Storage::new(directory.path());
+    let mut batch = storage.batch();
+    for index in 0u32..1500 {
+        let mut key = vec![251];
+        key.extend_from_slice(&index.to_be_bytes());
+        batch.put(&key, &[1]);
+    }
+    batch.commit().unwrap();
+
+    // Mutate key #1499 from inside the filter callback while scanning 1500 rows:
+    // the scan must still observe the original snapshot value [1].
+    let mut last_key = vec![251];
+    last_key.extend_from_slice(&1499u32.to_be_bytes());
+    let callback = storage.clone();
+    let last_key_clone = last_key.clone();
+    let all = storage
+        .try_collect_iterator(
+            IteratorStart::From(vec![251]),
+            IteratorDirection::Forward,
+            Box::new(|key| key.starts_with(&[251])),
+            Box::new(move |key, value| {
+                if key == [251, 0, 0, 0, 0] {
+                    callback.put(last_key_clone.clone(), vec![2]).unwrap();
+                }
+                Some(value.to_vec())
+            }),
+            1500,
+        )
+        .unwrap();
+    assert_eq!(all.len(), 1500);
+    assert_eq!(all.last().unwrap().value, vec![1]);
+    assert_eq!(storage.get(last_key).unwrap(), Some(vec![2]));
+
+    // A bounded scan with limit=5 must stop immediately without scanning the remaining 1495 rows.
+    let scanned = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let scanned_clone = std::sync::Arc::clone(&scanned);
+    let limited = storage
+        .try_collect_iterator(
+            IteratorStart::From(vec![251]),
+            IteratorDirection::Forward,
+            Box::new(move |key| {
+                scanned_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                key.starts_with(&[251])
+            }),
+            Box::new(|_, value| Some(value.to_vec())),
+            5,
+        )
+        .unwrap();
+    assert_eq!(limited.len(), 5);
+    assert_eq!(scanned.load(std::sync::atomic::Ordering::SeqCst), 5);
+}
+
 #[cfg(feature = "sqlite")]
 #[test]
 fn sqlite_decode_errors_return_errors_and_leave_the_connection_usable() {
