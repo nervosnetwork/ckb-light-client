@@ -22,6 +22,8 @@ use std::{
 #[derive(Clone)]
 pub struct Storage {
     pub(crate) conn: Arc<Mutex<Connection>>,
+    read_conn: Arc<Mutex<Connection>>,
+    db_path: Arc<PathBuf>,
 }
 
 impl Storage {
@@ -42,12 +44,72 @@ impl Storage {
         )
         .unwrap_or_else(|e| panic!("Failed to open sqlite database: {:?}", e));
 
-        // Initialize the schema
+        // Initialize the schema (enables WAL mode before opening the reader connection)
         Self::init_schema(&conn).expect("Failed to initialize sqlite schema");
+        let read_conn = Self::open_read_connection(&db_path)
+            .unwrap_or_else(|e| panic!("Failed to open sqlite read connection: {:?}", e));
 
         Self {
             conn: Arc::new(Mutex::new(conn)),
+            read_conn: Arc::new(Mutex::new(read_conn)),
+            db_path: Arc::new(db_path),
         }
+    }
+
+    fn open_read_connection(db_path: &Path) -> Result<Connection> {
+        let conn = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.execute_batch(
+            r#"
+            PRAGMA query_only = ON;
+            PRAGMA busy_timeout = 5000;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA mmap_size = 268435456;
+            PRAGMA cache_size = -65536;
+            "#,
+        )?;
+        Ok(conn)
+    }
+
+    fn run_iterator_query(
+        conn: &mut Connection,
+        start: &IteratorStart,
+        direction: IteratorDirection,
+        take_while_fn: TakeWhileFn,
+        filter_map_fn: FilterMapFn,
+        limit: usize,
+    ) -> Result<Vec<KVPair>> {
+        let transaction = conn.transaction()?;
+        let (order, comparison) = match (direction, start.should_skip_first()) {
+            (IteratorDirection::Forward, false) => ("ASC", ">="),
+            (IteratorDirection::Forward, true) => ("ASC", ">"),
+            (IteratorDirection::Reverse, false) => ("DESC", "<="),
+            (IteratorDirection::Reverse, true) => ("DESC", "<"),
+        };
+        let mut statement = transaction.prepare(&format!(
+            "SELECT key, value FROM kv_store WHERE key {comparison} ? ORDER BY key {order}"
+        ))?;
+        let mut query = statement.query(rusqlite::params![start.key()])?;
+        let mut result = Vec::new();
+        while let Some(row) = query.next()? {
+            let key: Vec<u8> = row.get(0)?;
+            if !take_while_fn(&key) {
+                break;
+            }
+            let value: Vec<u8> = row.get(1)?;
+            if let Some(mapped) = filter_map_fn(&key, &value) {
+                result.push(KVPair { key, value: mapped });
+                if result.len() == limit {
+                    break;
+                }
+            }
+        }
+        drop(query);
+        drop(statement);
+        transaction.commit()?;
+        Ok(result)
     }
 
     fn init_schema(conn: &Connection) -> Result<()> {
@@ -231,40 +293,36 @@ impl StorageBackend for Storage {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        // Materialize the selected prefix from one SELECT before invoking a
-        // filter callback: the callback may read this non-reentrant connection.
-        let rows = {
-            let conn = self
-                .conn
-                .lock()
-                .map_err(|_| crate::error::Error::runtime("poisoned database lock"))?;
-            let (order, comparison) = match (direction, start.should_skip_first()) {
-                (IteratorDirection::Forward, false) => ("ASC", ">="),
-                (IteratorDirection::Forward, true) => ("ASC", ">"),
-                (IteratorDirection::Reverse, false) => ("DESC", "<="),
-                (IteratorDirection::Reverse, true) => ("DESC", "<"),
-            };
-            let mut statement = conn.prepare(&format!(
-                "SELECT key, value FROM kv_store WHERE key {comparison} ? ORDER BY key {order}"
-            ))?;
-            let mut query = statement.query(rusqlite::params![start.key()])?;
-            let mut rows = Vec::new();
-            while let Some(row) = query.next()? {
-                let key: Vec<u8> = row.get(0)?;
-                if !take_while_fn(&key) {
-                    break;
-                }
-                rows.push((key, row.get::<_, Vec<u8>>(1)?));
+        if self.conn.is_poisoned() {
+            return Err(crate::error::Error::runtime("poisoned database lock"));
+        }
+        // Stream from a dedicated WAL read-only connection so one scan holds a
+        // single consistent SQLite snapshot without locking `self.conn` (allowing
+        // `filter_map_fn` to call `self.get`/`self.put` without deadlocking).
+        match self.read_conn.try_lock() {
+            Ok(mut read_conn) => Self::run_iterator_query(
+                &mut read_conn,
+                &start,
+                direction,
+                take_while_fn,
+                filter_map_fn,
+                limit,
+            ),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let mut fallback = Self::open_read_connection(&self.db_path)?;
+                Self::run_iterator_query(
+                    &mut fallback,
+                    &start,
+                    direction,
+                    take_while_fn,
+                    filter_map_fn,
+                    limit,
+                )
             }
-            rows
-        };
-        Ok(rows
-            .into_iter()
-            .filter_map(|(key, value)| {
-                filter_map_fn(&key, &value).map(|value| KVPair { key, value })
-            })
-            .take(limit)
-            .collect())
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                Err(crate::error::Error::runtime("poisoned database lock"))
+            }
+        }
     }
 
     fn get(&self, key: Vec<u8>) -> Result<Option<Vec<u8>>> {
