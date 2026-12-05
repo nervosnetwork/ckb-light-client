@@ -32,7 +32,12 @@ pub(super) const INDEX_UNCERTAIN: &str = "INDEX_UNCERTAIN_V1";
 const INDEX_FORMAT: &str = "INDEX_ASSOCIATIONS_V1";
 const RECOVERY_FORMAT: &str = "INDEX_RECOVERY_V2";
 const INDEX_WRITING: &str = "INDEX_WRITING_V1";
+pub(super) const INDEX_WRITING_BLOCK: u8 = 1;
+pub(super) const INDEX_WRITING_REGISTRATION: u8 = 2;
 const INDEX_REVISION: &str = "INDEX_REVISION_V1";
+const UNVERIFIED_INDEX_MESSAGE: &str =
+    "watched index coverage is unverified; resume in-place repair before querying";
+const REPAIR_IN_PROGRESS_MESSAGE: &str = "watched coverage is being reindexed in place";
 
 fn meta(name: &str) -> Vec<u8> {
     Key::Meta(name).into_vec()
@@ -471,8 +476,8 @@ pub(crate) fn transaction<S: StorageBackend + ?Sized>(
             index,
         }));
     }
-    Err(Error::runtime(
-        "canonical_state:retry: transaction observation changed",
+    Err(Error::canonical_state_retry(
+        "transaction observation changed",
     ))
 }
 pub(crate) fn indexed_transaction<S: StorageBackend + ?Sized>(
@@ -482,11 +487,13 @@ pub(crate) fn indexed_transaction<S: StorageBackend + ?Sized>(
     index: u32,
 ) -> Result<packed::Transaction> {
     let tx = transaction(storage, hash)?.ok_or_else(|| {
-        Error::runtime("canonical_state:rebuild_required: indexed transaction needs authenticated inclusion and in-place coverage repair")
+        Error::canonical_state_rebuild_required(
+            "indexed transaction needs authenticated inclusion and in-place coverage repair",
+        )
     })?;
     if tx.number != number || tx.index != index {
-        return Err(Error::runtime(
-            "canonical_state:rebuild_required: indexed position differs from verified inclusion",
+        return Err(Error::canonical_state_rebuild_required(
+            "indexed position differs from verified inclusion",
         ));
     }
     Ok(tx.transaction)
@@ -497,10 +504,10 @@ pub(crate) fn index_ready<S: StorageBackend + ?Sized>(storage: &S) -> Result<()>
     if rows.len() != 3
         || rows[0].is_some()
         || (uncertainty.is_some() && uncertainty != Some(&[2]))
-        || rows[2].as_deref() == Some(&[2])
+        || rows[2].as_deref() == Some(&[INDEX_WRITING_REGISTRATION])
     {
-        return Err(Error::runtime(
-            "canonical_state:rebuild_required: watched index interrupted or chain continuity unknown; resume in-place repair before querying",
+        return Err(Error::canonical_state_rebuild_required(
+            "watched index interrupted or chain continuity unknown; resume in-place repair before querying",
         ));
     }
     Ok(())
@@ -537,6 +544,39 @@ pub(crate) fn query_context_for_capacity<S: StorageBackend + ?Sized>(
     query_context_inner(storage, Some(scope), true)
 }
 
+fn has_pending_matched_blocks<S: StorageBackend + ?Sized>(storage: &S) -> Result<bool> {
+    let prefix = meta(super::MATCHED_FILTER_BLOCKS_KEY);
+    let select = prefix.clone();
+    let rows = storage.try_collect_iterator(
+        IteratorStart::From(prefix),
+        IteratorDirection::Forward,
+        Box::new(move |key| key.starts_with(&select)),
+        Box::new(|_, _| Some(Vec::new())),
+        1,
+    )?;
+    Ok(!rows.is_empty())
+}
+
+fn is_active_block_write<S: StorageBackend + ?Sized>(
+    storage: &S,
+    expected_revision: Option<&[u8]>,
+) -> Result<bool> {
+    if has_pending_matched_blocks(storage)? {
+        return Ok(true);
+    }
+    // `finish_index` atomically clears `INDEX_WRITING_V1`, removes the completed
+    // `MATCHED_BLOCKS` range, and increments `INDEX_REVISION_V1`. Re-check both
+    // markers so a commit landing between the snapshot and range scan is still
+    // classified as transient rather than stranded.
+    let rows = storage.get_many(&[meta(INDEX_WRITING), meta(INDEX_REVISION)])?;
+    let Ok([writing, revision]): std::result::Result<[Option<Vec<u8>>; 2], _> = rows.try_into()
+    else {
+        return Ok(false);
+    };
+    Ok(writing.as_deref() != Some(&[INDEX_WRITING_BLOCK])
+        || revision.as_deref() != expected_revision)
+}
+
 fn query_context_inner<S: StorageBackend + ?Sized>(
     storage: &S,
     scope: Option<&[u8]>,
@@ -551,33 +591,81 @@ fn query_context_inner<S: StorageBackend + ?Sized>(
         meta(INDEX_REVISION),
         meta(CONTEXT),
         meta(RECOVERY_FORMAT),
+        meta(recovery::REGISTRATION),
+        meta(recovery::REPAIR),
     ])?;
-    let legacy_rollback = rows.get(2).and_then(Option::as_deref) == Some(&[2]);
-    if rows.len() != 8
-        || rows[1].is_some()
-        || (rows[2].is_some() && !(allow_capacity_prefix && legacy_rollback))
-        || rows[3].as_deref() != Some(&[1])
-        || rows[4].is_some()
-        || rows[7].as_deref() != Some(&[2])
+    let Ok(
+        [last_state, transition, index_uncertain, index_format, index_writing, index_revision, context, recovery_format, registration, repair],
+    ): std::result::Result<[Option<Vec<u8>>; 10], _> = rows.try_into()
+    else {
+        return Err(Error::canonical_state_rebuild_required(
+            UNVERIFIED_INDEX_MESSAGE,
+        ));
+    };
+    let legacy_rollback = index_uncertain.as_deref() == Some(&[2]);
+    let writing_marker = index_writing.as_deref();
+    let registration_pending = registration.is_some();
+    let repair_pending = repair.is_some();
+    // `recovery::initialize_repair` deliberately deletes both format markers while
+    // `INDEX_REPAIR_V2` is active and restores them atomically in `complete_repair`.
+    let repair_cleared_format =
+        repair_pending && index_format.is_none() && recovery_format.is_none();
+    let format_unverified = !repair_cleared_format
+        && (index_format.as_deref() != Some(&[1]) || recovery_format.as_deref() != Some(&[2]));
+    let unrecoverable_write = match writing_marker {
+        None | Some(&[INDEX_WRITING_BLOCK]) => false,
+        Some(&[INDEX_WRITING_REGISTRATION]) => !registration_pending,
+        Some(_) => true,
+    };
+    if transition.is_some()
+        || (index_uncertain.is_some() && !(allow_capacity_prefix && legacy_rollback))
+        || format_unverified
+        || unrecoverable_write
     {
-        return Err(Error::runtime(
-            "canonical_state:rebuild_required: watched index coverage is unverified; resume in-place repair before querying",
+        return Err(Error::canonical_state_rebuild_required(
+            UNVERIFIED_INDEX_MESSAGE,
         ));
     }
-    let mut state = rows[0]
-        .clone()
-        .ok_or_else(|| Error::runtime("missing accepted state"))?;
+    let mut state = last_state.ok_or_else(|| Error::runtime("missing accepted state"))?;
     let tip = parse_tip(Some(&state)).ok_or_else(|| Error::runtime("invalid accepted state"))?;
-    if legacy_rollback && !allow_capacity_prefix {
-        return Err(Error::runtime(
-            "canonical_state:repair_pending: watched coverage was rolled back",
-        ));
-    }
-    if rows[6]
+    if context
         .as_deref()
         .is_some_and(|context| context != tip.hash().as_slice())
     {
         return Err(Error::runtime("accepted state and chain context disagree"));
+    }
+    if repair_pending {
+        return Err(Error::canonical_state_repair_pending(
+            REPAIR_IN_PROGRESS_MESSAGE,
+        ));
+    }
+    match writing_marker {
+        Some(&[INDEX_WRITING_BLOCK]) => {
+            if is_active_block_write(storage, index_revision.as_deref())? {
+                return Err(Error::canonical_state_retry(
+                    "watched index write in progress; retry query after commit",
+                ));
+            }
+            return Err(Error::canonical_state_rebuild_required(
+                UNVERIFIED_INDEX_MESSAGE,
+            ));
+        }
+        Some(&[INDEX_WRITING_REGISTRATION]) => {
+            return Err(Error::canonical_state_retry(
+                "watched script registration in progress; retry query after commit",
+            ));
+        }
+        Some(_) => {
+            return Err(Error::canonical_state_rebuild_required(
+                UNVERIFIED_INDEX_MESSAGE,
+            ));
+        }
+        None => {}
+    }
+    if legacy_rollback && !allow_capacity_prefix {
+        return Err(Error::canonical_state_repair_pending(
+            "watched coverage was rolled back",
+        ));
     }
     let affects_scope = match scope {
         Some(scope) => coverage::affects_scope(storage, scope, tip.number())?,
@@ -587,12 +675,12 @@ fn query_context_inner<S: StorageBackend + ?Sized>(
         (true, Some(scope)) => !coverage::prefix_query_available(storage, scope, tip.number())?,
         _ => affects_scope,
     };
-    if affected || recovery::repair_pending(storage)? {
-        return Err(Error::runtime(
-            "canonical_state:repair_pending: watched coverage is being reindexed in place",
+    if affected {
+        return Err(Error::canonical_state_repair_pending(
+            REPAIR_IN_PROGRESS_MESSAGE,
         ));
     }
-    if let Some(revision) = &rows[5] {
+    if let Some(revision) = &index_revision {
         state.extend_from_slice(revision);
     }
     if let Some(scope) = scope {
@@ -614,8 +702,8 @@ pub(crate) fn check_query_context<S: StorageBackend + ?Sized>(
     context: &[u8],
 ) -> Result<()> {
     if query_context(storage)? != context {
-        return Err(Error::runtime(
-            "canonical_state:retry: chain or watched index changed during query",
+        return Err(Error::canonical_state_retry(
+            "chain or watched index changed during query",
         ));
     }
     Ok(())
@@ -627,8 +715,8 @@ pub(crate) fn check_query_context_for<S: StorageBackend + ?Sized>(
     scope: &[u8],
 ) -> Result<()> {
     if query_context_for(storage, scope)? != context {
-        return Err(Error::runtime(
-            "canonical_state:retry: chain or watched index changed during query",
+        return Err(Error::canonical_state_retry(
+            "chain or watched index changed during query",
         ));
     }
     Ok(())
@@ -640,8 +728,8 @@ pub(crate) fn check_query_context_for_capacity<S: StorageBackend + ?Sized>(
     scope: &[u8],
 ) -> Result<()> {
     if query_context_for_capacity(storage, scope)? != context {
-        return Err(Error::runtime(
-            "canonical_state:retry: chain or watched index changed during query",
+        return Err(Error::canonical_state_retry(
+            "chain or watched index changed during query",
         ));
     }
     Ok(())
@@ -674,8 +762,8 @@ pub(crate) fn forward_capacity_header<S: StorageBackend + ?Sized>(
             .map(u64::from_be_bytes)
             .map_err(|_| Error::runtime("invalid watched cursor"))?;
         if cursor.is_some_and(|old| old != number) {
-            return Err(Error::runtime(
-                "canonical_state:retry: capacity cursors are not aligned",
+            return Err(Error::canonical_state_retry(
+                "capacity cursors are not aligned",
             ));
         }
         cursor = Some(number);
@@ -713,10 +801,10 @@ fn indexed_header_at_or_before<S: StorageBackend + ?Sized>(
         .map(|row| packed::Byte32::from_slice(&row.value))
         .transpose()
         .map_err(|_| Error::runtime("invalid indexed block hash"))?
-        .ok_or_else(|| Error::runtime("canonical_state:retry: indexed header is not available"))?;
+        .ok_or_else(|| Error::canonical_state_retry("indexed header is not available"))?;
     let bytes = storage
         .get(Key::BlockHash(&hash).into_vec())?
-        .ok_or_else(|| Error::runtime("canonical_state:retry: indexed header is not available"))?;
+        .ok_or_else(|| Error::canonical_state_retry("indexed header is not available"))?;
     let header = bytes
         .get(..packed::Header::TOTAL_SIZE)
         .and_then(|bytes| packed::Header::from_slice(bytes).ok())
@@ -726,31 +814,31 @@ fn indexed_header_at_or_before<S: StorageBackend + ?Sized>(
         || header_number > number
         || !anchor_current(storage, &header)?
     {
-        return Err(Error::runtime(
-            "canonical_state:retry: indexed header is not current",
+        return Err(Error::canonical_state_retry(
+            "indexed header is not current",
         ));
     }
     if let Some(scope) = scope {
         let Some(start) = coverage::script_start(storage, scope)? else {
-            return Err(Error::runtime(
-                "canonical_state:retry: watched registration height is unavailable",
+            return Err(Error::canonical_state_retry(
+                "watched registration height is unavailable",
             ));
         };
         if header_number < start {
-            return Err(Error::runtime(
-                "canonical_state:retry: indexed header predates watched registration",
+            return Err(Error::canonical_state_retry(
+                "indexed header predates watched registration",
             ));
         }
     }
     if header_number < number {
         let Some(scope) = scope else {
-            return Err(Error::runtime(
-                "canonical_state:retry: indexed header is not available",
+            return Err(Error::canonical_state_retry(
+                "indexed header is not available",
             ));
         };
         if has_indexed_activity_after(storage, scope, header_number, number)? {
-            return Err(Error::runtime(
-                "canonical_state:retry: indexed header does not cover the watched prefix",
+            return Err(Error::canonical_state_retry(
+                "indexed header does not cover the watched prefix",
             ));
         }
     }
@@ -815,7 +903,7 @@ pub(crate) fn forward_capacity_header_for<S: StorageBackend + ?Sized>(
     forward_capacity_header(storage, accepted)
 }
 pub(crate) fn begin_index<S: StorageBackend + ?Sized>(storage: &S) -> Result<()> {
-    storage.put(meta(INDEX_WRITING), vec![1])
+    storage.put(meta(INDEX_WRITING), vec![INDEX_WRITING_BLOCK])
 }
 
 /// Fence registration and report whether genesis indexing is safe.
@@ -828,7 +916,7 @@ pub(crate) fn begin_registration<S: StorageBackend + ?Sized>(storage: &S) -> Res
     {
         batch.put(&meta(INDEX_UNCERTAIN), &[1]);
     }
-    batch.put(&meta(INDEX_WRITING), &[2]);
+    batch.put(&meta(INDEX_WRITING), &[INDEX_WRITING_REGISTRATION]);
     batch.commit()?;
     Ok(!interrupted)
 }
@@ -1006,5 +1094,275 @@ mod investigation_index_replay {
             .unwrap();
         assert_eq!(capacity.capacity.value(), 0);
         eprintln!("INDEX_WRITING=[1]: preserved range replayed after reopen; spent capacity=0, cursor=2, fence cleared");
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::sync::Arc;
+
+    use ckb_types::{
+        core, packed,
+        prelude::{Builder, Entity},
+        U256,
+    };
+
+    use super::{
+        begin_index, finish_index, member, meta, query_context, recovery, INDEX_FORMAT,
+        INDEX_UNCERTAIN, INDEX_WRITING, INDEX_WRITING_BLOCK, INDEX_WRITING_REGISTRATION,
+        RECOVERY_FORMAT, TRANSITION,
+    };
+    use crate::{
+        error::{CanonicalStateErrorKind, Error},
+        service::{LightClientService, Order, SearchKey},
+        storage::{
+            BatchWriter, LightClientStorage, ScriptStatus, ScriptType, SetScriptsCommand, Storage,
+            StorageBackend,
+        },
+    };
+
+    #[test]
+    fn ordinary_index_write_returns_retry_and_same_queries_succeed_after_commit() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::new(directory.path());
+        let script = packed::Script::new_builder()
+            .args(packed::Bytes::from(vec![0x31, 0x34]))
+            .build();
+        let genesis = core::BlockBuilder::default().number(0u64).build();
+        storage.init_genesis_block(genesis.data());
+        storage.update_filter_scripts(
+            vec![ScriptStatus {
+                script: script.clone(),
+                script_type: ScriptType::Lock,
+                block_number: 0,
+            }],
+            SetScriptsCommand::All,
+        );
+        let transaction = core::TransactionBuilder::default()
+            .output(
+                packed::CellOutput::new_builder()
+                    .capacity(100u64)
+                    .lock(script.clone())
+                    .build(),
+            )
+            .output_data(packed::Bytes::default())
+            .build();
+        let block_one = core::BlockBuilder::default()
+            .number(1u64)
+            .epoch(core::EpochNumberWithFraction::new(0, 1, 100))
+            .parent_hash(genesis.hash())
+            .transaction(transaction.clone())
+            .build();
+        let block_two = core::BlockBuilder::default()
+            .number(2u64)
+            .epoch(core::EpochNumberWithFraction::new(0, 2, 100))
+            .parent_hash(block_one.hash())
+            .build();
+        storage.update_last_state(
+            &U256::from(3u64),
+            &block_two.header().data(),
+            &[block_one.header()],
+        );
+        let mut batch = storage.batch();
+        member(&mut batch, &block_one.header().data());
+        member(&mut batch, &block_two.header().data());
+        batch.commit().unwrap();
+        storage.add_positioned_matched_blocks(1, 1, vec![(1, block_one.hash())]);
+        begin_index(&storage).unwrap();
+        storage.filter_block(block_one.data());
+        finish_index(&storage, 1, 1).unwrap();
+
+        // Start a second ordinary background write for block 2 while block 1 is already indexed.
+        storage.add_positioned_matched_blocks(2, 1, vec![(2, block_two.hash())]);
+        begin_index(&storage).unwrap();
+        storage.filter_block(block_two.data());
+
+        let service = LightClientService::new(Arc::new(storage.clone()));
+        let make_search_key = || SearchKey {
+            script: script.clone().into(),
+            group_by_transaction: Some(true),
+            ..Default::default()
+        };
+
+        let tx_error = service
+            .get_transactions(make_search_key(), Order::Asc, 10.into(), None)
+            .err()
+            .expect("query during active ordinary write must return retry");
+        assert!(matches!(
+            tx_error,
+            Error::CanonicalState {
+                kind: CanonicalStateErrorKind::Retry,
+                ..
+            }
+        ));
+        assert!(tx_error.to_string().contains("canonical_state:retry:"));
+
+        let cells_error = service
+            .get_cells(make_search_key(), Order::Asc, 10.into(), None)
+            .err()
+            .expect("get_cells during active ordinary write must return retry");
+        assert!(matches!(
+            cells_error,
+            Error::CanonicalState {
+                kind: CanonicalStateErrorKind::Retry,
+                ..
+            }
+        ));
+
+        let capacity_error = service
+            .get_cells_capacity(make_search_key())
+            .err()
+            .expect("get_cells_capacity during active ordinary write must return retry");
+        assert!(matches!(
+            capacity_error,
+            Error::CanonicalState {
+                kind: CanonicalStateErrorKind::Retry,
+                ..
+            }
+        ));
+
+        // Malformed params still return Error::Config even while a write is active.
+        let bad_limit = service
+            .get_transactions(make_search_key(), Order::Asc, 0.into(), None)
+            .err()
+            .expect("limit=0 must fail param validation before canonical state check");
+        assert!(matches!(bad_limit, Error::Config(_)));
+
+        // Once the ordinary write commits, the exact same requests succeed unchanged.
+        finish_index(&storage, 2, 2).unwrap();
+        let txs = service
+            .get_transactions(make_search_key(), Order::Asc, 10.into(), None)
+            .unwrap();
+        assert_eq!(txs.objects.len(), 1);
+        let cells = service
+            .get_cells(make_search_key(), Order::Asc, 10.into(), None)
+            .unwrap();
+        assert_eq!(cells.objects.len(), 1);
+        let capacity = service.get_cells_capacity(make_search_key()).unwrap();
+        assert_eq!(capacity.capacity.value(), 100);
+    }
+
+    #[test]
+    fn query_context_distinguishes_transient_writes_from_unverified_repair_states() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::new(directory.path());
+        let genesis = core::BlockBuilder::default().number(0u64).build();
+        storage.init_genesis_block(genesis.data());
+        let block_one = core::BlockBuilder::default()
+            .number(1u64)
+            .epoch(core::EpochNumberWithFraction::new(0, 1, 100))
+            .parent_hash(genesis.hash())
+            .build();
+        storage.update_last_state(&U256::from(2u64), &block_one.header().data(), &[]);
+
+        // 1. Ordinary block write marker [1] with pending matched blocks -> Retry.
+        storage.add_positioned_matched_blocks(1, 1, vec![(1, block_one.hash())]);
+        storage
+            .put(meta(INDEX_WRITING), vec![INDEX_WRITING_BLOCK])
+            .unwrap();
+        assert!(matches!(
+            query_context(&storage).unwrap_err(),
+            Error::CanonicalState {
+                kind: CanonicalStateErrorKind::Retry,
+                ..
+            }
+        ));
+
+        // 2. Orphaned/stranded marker [1] without pending matched blocks -> RebuildRequired.
+        let mut range_key = meta(super::super::MATCHED_FILTER_BLOCKS_KEY);
+        range_key.extend_from_slice(&1u64.to_be_bytes());
+        storage.delete(&range_key).unwrap();
+        assert!(matches!(
+            query_context(&storage).unwrap_err(),
+            Error::CanonicalState {
+                kind: CanonicalStateErrorKind::RebuildRequired,
+                ..
+            }
+        ));
+
+        // 3. Journaled registration marker [2] + REGISTRATION -> Retry.
+        storage
+            .put(meta(INDEX_WRITING), vec![INDEX_WRITING_REGISTRATION])
+            .unwrap();
+        storage.put(meta(recovery::REGISTRATION), vec![1]).unwrap();
+        assert!(matches!(
+            query_context(&storage).unwrap_err(),
+            Error::CanonicalState {
+                kind: CanonicalStateErrorKind::Retry,
+                ..
+            }
+        ));
+
+        // 4. Bare interrupted registration marker [2] without REGISTRATION -> RebuildRequired.
+        storage.delete(&meta(recovery::REGISTRATION)).unwrap();
+        assert!(matches!(
+            query_context(&storage).unwrap_err(),
+            Error::CanonicalState {
+                kind: CanonicalStateErrorKind::RebuildRequired,
+                ..
+            }
+        ));
+
+        // 5. Genuine INDEX_UNCERTAIN takes precedence over active INDEX_WRITING=[1] -> RebuildRequired.
+        storage.delete(&meta(INDEX_WRITING)).unwrap();
+        storage.add_positioned_matched_blocks(1, 1, vec![(1, block_one.hash())]);
+        storage
+            .put(meta(INDEX_WRITING), vec![INDEX_WRITING_BLOCK])
+            .unwrap();
+        storage.put(meta(INDEX_UNCERTAIN), vec![1]).unwrap();
+        assert!(matches!(
+            query_context(&storage).unwrap_err(),
+            Error::CanonicalState {
+                kind: CanonicalStateErrorKind::RebuildRequired,
+                ..
+            }
+        ));
+
+        // 6. Active in-place repair clears both format markers and takes precedence over
+        //    transient INDEX_WRITING=[1] -> RepairPending.
+        storage.delete(&meta(INDEX_UNCERTAIN)).unwrap();
+        storage.delete(&meta(INDEX_FORMAT)).unwrap();
+        storage.delete(&meta(RECOVERY_FORMAT)).unwrap();
+        storage.put(meta(recovery::REPAIR), vec![1]).unwrap();
+        assert!(matches!(
+            query_context(&storage).unwrap_err(),
+            Error::CanonicalState {
+                kind: CanonicalStateErrorKind::RepairPending,
+                ..
+            }
+        ));
+
+        // 7. Unjournaled format loss (missing format markers without REPAIR) -> RebuildRequired.
+        storage.delete(&meta(recovery::REPAIR)).unwrap();
+        assert!(matches!(
+            query_context(&storage).unwrap_err(),
+            Error::CanonicalState {
+                kind: CanonicalStateErrorKind::RebuildRequired,
+                ..
+            }
+        ));
+        storage.put(meta(INDEX_FORMAT), vec![1]).unwrap();
+        storage.put(meta(RECOVERY_FORMAT), vec![2]).unwrap();
+
+        // 8. Unknown INDEX_WRITING marker value -> RebuildRequired.
+        storage.put(meta(INDEX_WRITING), vec![3]).unwrap();
+        assert!(matches!(
+            query_context(&storage).unwrap_err(),
+            Error::CanonicalState {
+                kind: CanonicalStateErrorKind::RebuildRequired,
+                ..
+            }
+        ));
+
+        // 9. Interrupted TRANSITION -> RebuildRequired.
+        storage.delete(&meta(INDEX_WRITING)).unwrap();
+        storage.put(meta(TRANSITION), vec![1]).unwrap();
+        assert!(matches!(
+            query_context(&storage).unwrap_err(),
+            Error::CanonicalState {
+                kind: CanonicalStateErrorKind::RebuildRequired,
+                ..
+            }
+        ));
     }
 }
