@@ -1,6 +1,6 @@
 use std::{cmp, sync::Arc};
 
-use ckb_network::{CKBProtocolHandler, PeerIndex, SupportProtocols};
+use ckb_network::{bytes::Bytes, CKBProtocolHandler, PeerIndex, SupportProtocols};
 use ckb_types::{
     core::BlockNumber, packed, prelude::*, utilities::merkle_mountain_range::VerifiableHeader,
     H256, U256,
@@ -8,7 +8,10 @@ use ckb_types::{
 use log::debug;
 
 use crate::{
-    protocols::{light_client::prelude::*, LastState, ProveRequest, ProveState, StatusCode},
+    protocols::{
+        light_client::prelude::*, LastState, LightClientProtocol, ProveRequest, ProveState,
+        StatusCode,
+    },
     storage::LightClientStorage,
     tests::{
         prelude::*,
@@ -3110,7 +3113,7 @@ async fn test_with_reorg_blocks(param: ReorgTestParameter) {
                     fixed.replacement_work_recovery(accepted_hash.clone());
                     protocol
                         .peers()
-                        .update_prove_request(peer_index, fixed)
+                        .replace_prove_request(peer_index, fixed)
                         .unwrap();
                     let last_header = chain
                         .shared()
@@ -3831,4 +3834,687 @@ async fn missing_block_fork_overlap_requires_recheck_before_progress() {
         ..Default::default()
     })
     .await;
+}
+
+fn build_continuous_send_last_state_proof(
+    chain: &impl RunningChainExt,
+    target_number: BlockNumber,
+) -> Bytes {
+    let snapshot = chain.shared().snapshot();
+    let last_header = snapshot
+        .get_verifiable_header_by_number(target_number)
+        .expect("target header stored");
+    let numbers = (0..target_number).collect::<Vec<_>>();
+    let headers = numbers
+        .iter()
+        .map(|number| {
+            snapshot
+                .get_verifiable_header_by_number(*number)
+                .expect("header stored")
+        })
+        .collect::<Vec<_>>();
+    let proof = chain.build_proof_by_numbers(target_number, &numbers);
+    assert!(
+        proof.is_empty(),
+        "continuous 0..{target_number} proof should have an empty MMR proof vector"
+    );
+    let content = packed::SendLastStateProof::new_builder()
+        .last_header(last_header)
+        .headers(headers.pack())
+        .proof(proof)
+        .build();
+    packed::LightClientMessage::new_builder()
+        .set(content)
+        .build()
+        .as_bytes()
+}
+
+fn sent_last_state_proof_target_hashes(nc: &MockNetworkContext) -> Vec<packed::Byte32> {
+    nc.sent_messages()
+        .borrow()
+        .iter()
+        .filter_map(|(_, _, data)| {
+            let message = packed::LightClientMessageReader::new_unchecked(data);
+            match message.to_enum() {
+                packed::LightClientMessageUnionReader::GetLastStateProof(content) => {
+                    Some(content.last_hash().to_entity())
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+fn setup_last_state_protocol(
+    chain: &impl RunningChainExt,
+    peer_index: PeerIndex,
+) -> (LightClientProtocol, MockNetworkContext) {
+    let nc = MockNetworkContext::new(SupportProtocols::LightClient);
+    let peers = chain.create_peers();
+    peers.add_peer(peer_index);
+    peers.request_last_state(peer_index).unwrap();
+    let protocol = chain.create_light_client_protocol(peers);
+    (protocol, nc)
+}
+
+fn build_send_last_state_message(last_header: packed::VerifiableHeader) -> Bytes {
+    packed::LightClientMessage::new_builder()
+        .set(
+            packed::SendLastState::new_builder()
+                .last_header(last_header)
+                .build(),
+        )
+        .build()
+        .as_bytes()
+}
+
+fn build_empty_last_state_proof_message(last_header: packed::VerifiableHeader) -> Bytes {
+    packed::LightClientMessage::new_builder()
+        .set(
+            packed::SendLastStateProof::new_builder()
+                .last_header(last_header)
+                .build(),
+        )
+        .build()
+        .as_bytes()
+}
+
+fn peer_last_state_hash(protocol: &LightClientProtocol, peer_index: PeerIndex) -> packed::Byte32 {
+    protocol
+        .get_peer_state(&peer_index)
+        .unwrap()
+        .get_last_state()
+        .unwrap()
+        .as_ref()
+        .header()
+        .hash()
+}
+
+fn peer_prove_request_hash(
+    protocol: &LightClientProtocol,
+    peer_index: PeerIndex,
+) -> Option<packed::Byte32> {
+    protocol
+        .get_peer_state(&peer_index)
+        .unwrap()
+        .get_prove_request()
+        .map(|request| request.get_last_header().header().hash())
+}
+
+async fn prove_initial_tip(
+    chain: &impl RunningChainExt,
+    protocol: &mut LightClientProtocol,
+    nc: &MockNetworkContext,
+    peer_index: PeerIndex,
+    height: BlockNumber,
+) {
+    let snapshot = chain.shared().snapshot();
+    let header = snapshot.get_verifiable_header_by_number(height).unwrap();
+    let expected_hash = header.header().calc_header_hash();
+    protocol
+        .received(
+            nc.context(),
+            peer_index,
+            build_send_last_state_message(header),
+        )
+        .await;
+    assert_eq!(
+        sent_last_state_proof_target_hashes(nc),
+        vec![expected_hash.clone()]
+    );
+    nc.sent_messages().borrow_mut().clear();
+
+    for _ in 0..2 {
+        let proof = build_continuous_send_last_state_proof(chain, height);
+        protocol.received(nc.context(), peer_index, proof).await;
+        if protocol.storage().get_tip_header().calc_header_hash() == expected_hash {
+            nc.sent_messages().borrow_mut().clear();
+            return;
+        }
+        assert_eq!(
+            sent_last_state_proof_target_hashes(nc),
+            vec![expected_hash.clone()]
+        );
+        nc.sent_messages().borrow_mut().clear();
+    }
+    panic!("initial tip {height} was not accepted");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn overlapping_last_state_announcement_converges_without_livelock() {
+    let chain = MockChain::new_with_dummy_pow("test-light-client").start();
+    let peer_index = PeerIndex::new(1);
+    let (mut protocol, nc) = setup_last_state_protocol(&chain, peer_index);
+
+    chain.mine_to(40);
+    let snapshot = chain.shared().snapshot();
+
+    // First prove block 5, matching issue #316's initial proved height.
+    prove_initial_tip(&chain, &mut protocol, &nc, peer_index, 5).await;
+
+    // Peer announces block 29 -> client sends GetLastStateProof(29).
+    let header_29 = snapshot.get_verifiable_header_by_number(29).unwrap();
+    let hash_29 = header_29.header().calc_header_hash();
+    protocol
+        .received(
+            nc.context(),
+            peer_index,
+            build_send_last_state_message(header_29),
+        )
+        .await;
+    assert_eq!(
+        sent_last_state_proof_target_hashes(&nc),
+        vec![hash_29.clone()]
+    );
+    nc.sent_messages().borrow_mut().clear();
+
+    // Before Reply(29) arrives, peer announces block 40. Client must record
+    // last_state = 40 without overwriting request = 29 or sending an overlapping request.
+    let header_40 = snapshot.get_verifiable_header_by_number(40).unwrap();
+    let hash_40 = header_40.header().calc_header_hash();
+    protocol
+        .received(
+            nc.context(),
+            peer_index,
+            build_send_last_state_message(header_40),
+        )
+        .await;
+    assert!(
+        sent_last_state_proof_target_hashes(&nc).is_empty(),
+        "must not send overlapping GetLastStateProof while block 29 is still in flight"
+    );
+    assert_eq!(peer_last_state_hash(&protocol, peer_index), hash_40);
+    assert_eq!(
+        peer_prove_request_hash(&protocol, peer_index),
+        Some(hash_29.clone())
+    );
+
+    // Reply(29) arrives -> proves 29 and immediately issues a single request for 40.
+    let proof_29 = build_continuous_send_last_state_proof(&chain, 29);
+    protocol.received(nc.context(), peer_index, proof_29).await;
+    assert_eq!(
+        protocol.storage().get_tip_header().calc_header_hash(),
+        hash_29
+    );
+    assert_eq!(
+        sent_last_state_proof_target_hashes(&nc),
+        vec![hash_40.clone()]
+    );
+    nc.sent_messages().borrow_mut().clear();
+
+    // Reply(40) arrives -> converges to exact block 40 hash with no redundant requests.
+    let proof_40 = build_continuous_send_last_state_proof(&chain, 40);
+    protocol.received(nc.context(), peer_index, proof_40).await;
+    assert!(nc.not_banned(peer_index));
+    assert_eq!(
+        protocol.storage().get_tip_header().calc_header_hash(),
+        hash_40
+    );
+    assert_eq!(peer_prove_request_hash(&protocol, peer_index), None);
+    let proved_hash = protocol
+        .get_peer_state(&peer_index)
+        .unwrap()
+        .get_prove_state()
+        .unwrap()
+        .get_last_header()
+        .header()
+        .hash();
+    assert_eq!(proved_hash, hash_40);
+    assert!(
+        sent_last_state_proof_target_hashes(&nc).is_empty(),
+        "redundant GetLastStateProof must stop once tip 40 is proved"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mismatched_continuous_proof_and_stale_empty_hint_do_not_rewind_request() {
+    let chain = MockChain::new_with_dummy_pow("test-light-client").start();
+    let peer_index = PeerIndex::new(1);
+    let (mut protocol, nc) = setup_last_state_protocol(&chain, peer_index);
+
+    chain.mine_to(40);
+    let snapshot = chain.shared().snapshot();
+
+    // Start from proved block 5 so block 40 is accepted directly via block 4 parent continuity.
+    prove_initial_tip(&chain, &mut protocol, &nc, peer_index, 5).await;
+
+    // Put peer in state: last_state = 40, prove_request = 40.
+    let header_40 = snapshot.get_verifiable_header_by_number(40).unwrap();
+    let hash_40 = header_40.header().calc_header_hash();
+    protocol
+        .received(
+            nc.context(),
+            peer_index,
+            build_send_last_state_message(header_40),
+        )
+        .await;
+    assert_eq!(
+        sent_last_state_proof_target_hashes(&nc),
+        vec![hash_40.clone()]
+    );
+    nc.sent_messages().borrow_mut().clear();
+
+    // 1. Late continuous proof for 29 (proof == [], headers == 0..29) arrives while expecting 40.
+    let late_proof_29 = build_continuous_send_last_state_proof(&chain, 29);
+    protocol
+        .received(nc.context(), peer_index, late_proof_29)
+        .await;
+    assert!(nc.not_banned(peer_index));
+    assert!(
+        sent_last_state_proof_target_hashes(&nc).is_empty(),
+        "late continuous proof must not trigger a re-request for block 29"
+    );
+    assert_eq!(peer_last_state_hash(&protocol, peer_index), hash_40);
+    assert_eq!(
+        peer_prove_request_hash(&protocol, peer_index),
+        Some(hash_40.clone())
+    );
+
+    // 2. Stale empty-proof hint for 29 (proof == [], headers == []) arrives while expecting 40.
+    let header_29 = snapshot.get_verifiable_header_by_number(29).unwrap();
+    protocol
+        .received(
+            nc.context(),
+            peer_index,
+            build_empty_last_state_proof_message(header_29),
+        )
+        .await;
+    assert!(nc.not_banned(peer_index));
+    assert!(
+        sent_last_state_proof_target_hashes(&nc).is_empty(),
+        "stale empty hint must not rewind active request from 40 to 29"
+    );
+
+    // 3. Matching proof for 40 arrives and converges cleanly.
+    let proof_40 = build_continuous_send_last_state_proof(&chain, 40);
+    protocol.received(nc.context(), peer_index, proof_40).await;
+    assert!(nc.not_banned(peer_index));
+    assert_eq!(
+        protocol.storage().get_tip_header().calc_header_hash(),
+        hash_40
+    );
+    assert!(sent_last_state_proof_target_hashes(&nc).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn intermediate_empty_hint_requests_latest_known_last_state() {
+    let chain = MockChain::new_with_dummy_pow("test-light-client").start();
+    let peer_index = PeerIndex::new(1);
+    let (mut protocol, nc) = setup_last_state_protocol(&chain, peer_index);
+
+    chain.mine_to(40);
+    let snapshot = chain.shared().snapshot();
+
+    // Request 29, then receive SendLastState(40) so request = 29 and last_state = 40.
+    let header_29 = snapshot.get_verifiable_header_by_number(29).unwrap();
+    protocol
+        .received(
+            nc.context(),
+            peer_index,
+            build_send_last_state_message(header_29),
+        )
+        .await;
+    nc.sent_messages().borrow_mut().clear();
+
+    let header_40 = snapshot.get_verifiable_header_by_number(40).unwrap();
+    let hash_40 = header_40.header().calc_header_hash();
+    protocol
+        .received(
+            nc.context(),
+            peer_index,
+            build_send_last_state_message(header_40),
+        )
+        .await;
+    assert!(sent_last_state_proof_target_hashes(&nc).is_empty());
+
+    // Full node answers Get(29) with an intermediate empty hint for 35.
+    // Client must clear request=29, preserve last_state=40 (not rewind to 35),
+    // and request GetLastStateProof(40).
+    let header_35 = snapshot.get_verifiable_header_by_number(35).unwrap();
+    protocol
+        .received(
+            nc.context(),
+            peer_index,
+            build_empty_last_state_proof_message(header_35),
+        )
+        .await;
+    assert!(nc.not_banned(peer_index));
+    assert_eq!(
+        sent_last_state_proof_target_hashes(&nc),
+        vec![hash_40.clone()]
+    );
+    assert_eq!(peer_last_state_hash(&protocol, peer_index), hash_40);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_state_rejects_overlapping_prove_request() {
+    let chain = MockChain::new_with_dummy_pow("test-light-client").start();
+    let peer_index = PeerIndex::new(1);
+    let (protocol, _nc) = setup_last_state_protocol(&chain, peer_index);
+    let peers = protocol.peers();
+
+    chain.mine_to(20);
+    let snapshot = chain.shared().snapshot();
+    let header_10: VerifiableHeader = snapshot.get_verifiable_header_by_number(10).unwrap().into();
+    let header_20: VerifiableHeader = snapshot.get_verifiable_header_by_number(20).unwrap().into();
+
+    peers
+        .update_last_state(peer_index, LastState::new(header_10.clone()))
+        .unwrap();
+    let request_10 = ProveRequest::new(LastState::new(header_10), Default::default());
+    peers
+        .update_prove_request(peer_index, request_10.clone())
+        .unwrap();
+
+    // Replacing an in-flight request via `replace_prove_request` is explicit and allowed.
+    let request_20 = ProveRequest::new(LastState::new(header_20), Default::default());
+    peers
+        .replace_prove_request(peer_index, request_20.clone())
+        .unwrap();
+    assert_eq!(
+        peer_prove_request_hash(&protocol, peer_index),
+        Some(request_20.get_last_header().header().hash())
+    );
+
+    // Calling `update_prove_request` while another request is active must be rejected.
+    let status = peers
+        .update_prove_request(peer_index, request_10)
+        .expect_err("overlapping prove request must fail at state machine level");
+    assert_eq!(status.code(), StatusCode::IncorrectLastState);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn equal_total_difficulty_empty_hint_does_not_reset_active_request() {
+    let chain = MockChain::new_with_dummy_pow("test-light-client").start();
+    let peer_index = PeerIndex::new(1);
+    let (mut protocol, nc) = setup_last_state_protocol(&chain, peer_index);
+
+    chain.mine_to(40);
+    let header_40 = chain
+        .shared()
+        .snapshot()
+        .get_verifiable_header_by_number(40)
+        .unwrap();
+    let hash_40 = header_40.header().calc_header_hash();
+    let total_difficulty_40 = VerifiableHeader::from(header_40.clone()).total_difficulty();
+
+    protocol
+        .received(
+            nc.context(),
+            peer_index,
+            build_send_last_state_message(header_40),
+        )
+        .await;
+    assert_eq!(
+        sent_last_state_proof_target_hashes(&nc),
+        vec![hash_40.clone()]
+    );
+    nc.sent_messages().borrow_mut().clear();
+
+    // Build an alternate block 40' with the exact same total difficulty but a different hash.
+    chain.rollback_to(39, Default::default());
+    chain.mine_to_with(40, |block| {
+        let timestamp: u64 = block.header().raw().timestamp().unpack();
+        block.as_advanced_builder().timestamp(timestamp + 1).build()
+    });
+    let fork_header_40 = chain
+        .shared()
+        .snapshot()
+        .get_verifiable_header_by_number(40)
+        .unwrap();
+    let fork_hash_40 = fork_header_40.header().calc_header_hash();
+    assert_ne!(fork_hash_40, hash_40);
+    assert_eq!(
+        VerifiableHeader::from(fork_header_40.clone()).total_difficulty(),
+        total_difficulty_40
+    );
+
+    protocol
+        .received(
+            nc.context(),
+            peer_index,
+            build_empty_last_state_proof_message(fork_header_40),
+        )
+        .await;
+    assert!(nc.not_banned(peer_index));
+    assert!(
+        sent_last_state_proof_target_hashes(&nc).is_empty(),
+        "equal-total-difficulty empty hint must not clear or re-send active request"
+    );
+    assert_eq!(
+        peer_prove_request_hash(&protocol, peer_index),
+        Some(hash_40.clone())
+    );
+    assert_eq!(peer_last_state_hash(&protocol, peer_index), hash_40);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_blocks_proof_empty_hint_does_not_rewind_last_state() {
+    let chain = MockChain::new_with_dummy_pow("test-light-client").start();
+    let peer_index = PeerIndex::new(1);
+    let (mut protocol, nc) = setup_last_state_protocol(&chain, peer_index);
+
+    chain.mine_to(40);
+    let snapshot = chain.shared().snapshot();
+    let header_29 = snapshot.get_verifiable_header_by_number(29).unwrap();
+    let header_35 = snapshot.get_verifiable_header_by_number(35).unwrap();
+    let header_40 = snapshot.get_verifiable_header_by_number(40).unwrap();
+    let hash_29 = header_29.header().calc_header_hash();
+    let hash_40 = header_40.header().calc_header_hash();
+
+    protocol
+        .peers()
+        .update_last_state(peer_index, LastState::new(header_40.into()))
+        .unwrap();
+    let blocks_request = packed::GetBlocksProof::new_builder()
+        .last_hash(hash_29.clone())
+        .block_hashes(vec![hash_29].pack())
+        .build();
+    protocol
+        .peers()
+        .update_blocks_proof_request(peer_index, Some(blocks_request), false);
+
+    // Delayed empty SendBlocksProof hint for block 35 arrives after peer.last_state moved to 40.
+    let stale_blocks_hint = packed::LightClientMessage::new_builder()
+        .set(
+            packed::SendBlocksProof::new_builder()
+                .last_header(header_35)
+                .build(),
+        )
+        .build()
+        .as_bytes();
+    protocol
+        .received(nc.context(), peer_index, stale_blocks_hint)
+        .await;
+    assert!(nc.not_banned(peer_index));
+    assert_eq!(peer_last_state_hash(&protocol, peer_index), hash_40);
+}
+
+async fn enter_inflight_genesis_recovery(
+    chain: &impl RunningChainExt,
+    protocol: &mut LightClientProtocol,
+    nc: &MockNetworkContext,
+    peer_index: PeerIndex,
+    height: BlockNumber,
+) -> (packed::Byte32, Bytes) {
+    let header = chain
+        .shared()
+        .snapshot()
+        .get_verifiable_header_by_number(height)
+        .unwrap();
+    let hash = header.header().calc_header_hash();
+    protocol
+        .received(
+            nc.context(),
+            peer_index,
+            build_send_last_state_message(header),
+        )
+        .await;
+    nc.sent_messages().borrow_mut().clear();
+
+    let proof = build_continuous_send_last_state_proof(chain, height);
+    protocol
+        .received(nc.context(), peer_index, proof.clone())
+        .await;
+    assert!(protocol.peers().pending_continuity(peer_index).is_some());
+    assert_eq!(sent_last_state_proof_target_hashes(nc), vec![hash.clone()]);
+    nc.sent_messages().borrow_mut().clear();
+    (hash, proof)
+}
+
+async fn deliver_proof_and_assert_converged(
+    chain: &impl RunningChainExt,
+    protocol: &mut LightClientProtocol,
+    nc: &MockNetworkContext,
+    peer_index: PeerIndex,
+    height: BlockNumber,
+    expected_hash: &packed::Byte32,
+) {
+    let proof = build_continuous_send_last_state_proof(chain, height);
+    protocol.received(nc.context(), peer_index, proof).await;
+    assert!(nc.not_banned(peer_index));
+    assert_eq!(
+        protocol.storage().get_tip_header().calc_header_hash(),
+        *expected_hash
+    );
+    assert!(sent_last_state_proof_target_hashes(nc).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inflight_genesis_recovery_survives_newer_last_state_announcement() {
+    let chain = MockChain::new_with_dummy_pow("test-light-client").start();
+    let peer_index = PeerIndex::new(1);
+    let (mut protocol, nc) = setup_last_state_protocol(&chain, peer_index);
+
+    chain.mine_to(40);
+    let header_40 = chain
+        .shared()
+        .snapshot()
+        .get_verifiable_header_by_number(40)
+        .unwrap();
+    let hash_40 = header_40.header().calc_header_hash();
+
+    let (hash_29, proof_29) =
+        enter_inflight_genesis_recovery(&chain, &mut protocol, &nc, peer_index, 29).await;
+
+    // A newer SendLastState(40) arrives while the genesis recovery request for 29 is in flight,
+    // and the periodic continuity scheduler ticks before Reply(29) arrives.
+    protocol
+        .received(
+            nc.context(),
+            peer_index,
+            build_send_last_state_message(header_40),
+        )
+        .await;
+    assert!(sent_last_state_proof_target_hashes(&nc).is_empty());
+    protocol.request_continuity(&nc.context());
+    assert!(
+        protocol.peers().pending_continuity(peer_index).is_some(),
+        "in-flight genesis recovery must retain pending_continuity across newer SendLastState"
+    );
+
+    // Valid recovery proof for 29 settles without InvalidSamples, accepts 29, and requests 40.
+    protocol.received(nc.context(), peer_index, proof_29).await;
+    assert!(nc.not_banned(peer_index));
+    assert_eq!(
+        protocol.storage().get_tip_header().calc_header_hash(),
+        hash_29
+    );
+    assert_eq!(
+        sent_last_state_proof_target_hashes(&nc),
+        vec![hash_40.clone()]
+    );
+    nc.sent_messages().borrow_mut().clear();
+
+    deliver_proof_and_assert_converged(&chain, &mut protocol, &nc, peer_index, 40, &hash_40).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uncommitted_replacement_work_proof_clears_request_and_proves_newer_tip() {
+    let chain = MockChain::new_with_dummy_pow("test-light-client").start();
+    let peer_1 = PeerIndex::new(1);
+    let peer_2 = PeerIndex::new(2);
+    let (mut protocol, nc) = setup_last_state_protocol(&chain, peer_1);
+    protocol.peers().add_peer(peer_2);
+    protocol.peers().request_last_state(peer_2).unwrap();
+
+    chain.mine_to(40);
+    let header_40 = chain
+        .shared()
+        .snapshot()
+        .get_verifiable_header_by_number(40)
+        .unwrap();
+    let hash_40 = header_40.header().calc_header_hash();
+
+    let (_, proof_29) =
+        enter_inflight_genesis_recovery(&chain, &mut protocol, &nc, peer_1, 29).await;
+
+    // Peer 1 announces block 40 while its recovery proof for 29 is still in flight.
+    protocol
+        .received(
+            nc.context(),
+            peer_1,
+            build_send_last_state_message(header_40),
+        )
+        .await;
+    assert!(sent_last_state_proof_target_hashes(&nc).is_empty());
+
+    // Meanwhile Peer 2 advances storage tip from genesis to block 5, causing Peer 1's
+    // genesis-anchored replacement-work commit to return Ok(false).
+    prove_initial_tip(&chain, &mut protocol, &nc, peer_2, 5).await;
+
+    // Peer 1's recovery proof for 29 arrives: commit returns Ok(false), so Peer 1 must
+    // clear its obsolete recovery state and immediately request block 40 instead of wedging.
+    protocol.received(nc.context(), peer_1, proof_29).await;
+    assert!(nc.not_banned(peer_1));
+    assert_eq!(
+        sent_last_state_proof_target_hashes(&nc),
+        vec![hash_40.clone()]
+    );
+    assert_eq!(
+        peer_prove_request_hash(&protocol, peer_1),
+        Some(hash_40.clone())
+    );
+    nc.sent_messages().borrow_mut().clear();
+
+    deliver_proof_and_assert_converged(&chain, &mut protocol, &nc, peer_1, 40, &hash_40).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uncommitted_replacement_work_proof_reproves_stationary_peer_tip() {
+    let chain = MockChain::new_with_dummy_pow("test-light-client").start();
+    let peer_1 = PeerIndex::new(1);
+    let peer_2 = PeerIndex::new(2);
+    let (mut protocol, nc) = setup_last_state_protocol(&chain, peer_1);
+    protocol.peers().add_peer(peer_2);
+    protocol.peers().request_last_state(peer_2).unwrap();
+
+    chain.mine_to(29);
+
+    // Peer 1 stays stationary at block 29 while entering genesis recovery anchored at genesis.
+    let (hash_29, proof_29) =
+        enter_inflight_genesis_recovery(&chain, &mut protocol, &nc, peer_1, 29).await;
+
+    // Meanwhile Peer 2 advances storage tip from genesis to block 5.
+    prove_initial_tip(&chain, &mut protocol, &nc, peer_2, 5).await;
+
+    // Peer 1's obsolete recovery proof for 29 returns Ok(false). Because Peer 1's cached
+    // prove_state(29) is also cleared, Peer 1 immediately re-requests block 29 against tip 5
+    // rather than leaving storage stuck at block 5.
+    protocol
+        .received(nc.context(), peer_1, proof_29.clone())
+        .await;
+    assert!(nc.not_banned(peer_1));
+    assert!(protocol
+        .get_peer_state(&peer_1)
+        .unwrap()
+        .get_prove_state()
+        .is_none());
+    assert_eq!(
+        sent_last_state_proof_target_hashes(&nc),
+        vec![hash_29.clone()]
+    );
+    nc.sent_messages().borrow_mut().clear();
+
+    deliver_proof_and_assert_converged(&chain, &mut protocol, &nc, peer_1, 29, &hash_29).await;
 }
