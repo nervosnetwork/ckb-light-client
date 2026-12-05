@@ -104,10 +104,22 @@ impl<'a> SendLastStateProofProcess<'a> {
 
         // Update the last state if the response contains a new one.
         if !original_request.is_same_as(&last_header) {
-            if self.message.proof().is_empty() {
+            if self.message.proof().is_empty() && self.message.headers().is_empty() {
+                let request_total_difficulty =
+                    original_request.get_last_header().total_difficulty();
+                if last_header.total_difficulty() <= request_total_difficulty {
+                    debug!(
+                        "peer {} sent stale empty last state proof for block#{} (requested block#{})",
+                        self.peer_index,
+                        last_header.header().number(),
+                        original_request.get_last_header().header().number(),
+                    );
+                    return Status::ok();
+                }
+                self.protocol.peers().clear_prove_request(self.peer_index);
                 return_if_failed!(self
                     .protocol
-                    .process_last_state(self.peer_index, last_header));
+                    .update_last_state_if_not_stale(self.peer_index, last_header));
                 let is_sent = return_if_failed!(
                     self.protocol
                         .get_last_state_proof(self.nc, self.peer_index)
@@ -282,6 +294,10 @@ impl<'a> SendLastStateProofProcess<'a> {
                 {
                     return StatusCode::InvalidSamples.into();
                 }
+                if self.protocol.storage().get_tip_header().calc_header_hash() != accepted_tip {
+                    return self.abort_obsolete_recovery_and_reprobe().await;
+                }
+                self.protocol.peers().clear_prove_request(self.peer_index);
                 self.protocol.request_genesis_recovery(
                     self.peer_index,
                     accepted_tip,
@@ -464,7 +480,7 @@ impl<'a> SendLastStateProofProcess<'a> {
                 return_if_failed!(self
                     .protocol
                     .peers()
-                    .update_prove_request(self.peer_index, prove_request));
+                    .replace_prove_request(self.peer_index, prove_request));
 
                 let message = packed::LightClientMessage::new_builder()
                     .set(content)
@@ -475,6 +491,7 @@ impl<'a> SendLastStateProofProcess<'a> {
                 return StatusCode::RequireRecheck.with_context(errmsg);
             } else {
                 warn!("peer {}, build prove request failed", self.peer_index);
+                self.protocol.peers().clear_prove_request(self.peer_index);
             }
         } else {
             let reorg_last_headers = headers[..reorg_count]
@@ -576,13 +593,35 @@ impl<'a> SendLastStateProofProcess<'a> {
                     .commit_prove_state(self.peer_index, prove_state.clone())
                     .await
             );
-            if !committed && prove_state.verified_replacement_work.is_some() {
-                return Status::ok();
+            if !committed {
+                return self.abort_obsolete_recovery_and_reprobe().await;
             }
             self.protocol.request_continuity(self.nc);
+            let is_sent = return_if_failed!(
+                self.protocol
+                    .get_last_state_proof(self.nc, self.peer_index)
+                    .await
+            );
+            if !is_sent {
+                trace!(
+                    "peer {} has no newer last state to prove after commit",
+                    self.peer_index
+                );
+            }
         }
 
         debug!("block proof verify passed for peer: {}", self.peer_index);
+        Status::ok()
+    }
+
+    async fn abort_obsolete_recovery_and_reprobe(&self) -> Status {
+        self.protocol
+            .finish_genesis_recovery_attempt(self.peer_index);
+        let _ = return_if_failed!(
+            self.protocol
+                .get_last_state_proof(self.nc, self.peer_index)
+                .await
+        );
         Status::ok()
     }
 }

@@ -1130,8 +1130,21 @@ impl PeerState {
         }
     }
 
+    fn receive_last_state_if_not_stale(
+        self,
+        new_last_state: LastState,
+    ) -> Result<(Self, bool), Status> {
+        let should_update = self.get_last_state().is_none_or(|current| {
+            new_last_state.as_ref().total_difficulty() >= current.as_ref().total_difficulty()
+        });
+        if !should_update {
+            return Ok((self, false));
+        }
+        Ok((self.receive_last_state(new_last_state)?, true))
+    }
+
     fn request_last_state_proof(
-        mut self,
+        self,
         new_request: ProveRequest,
         new_when_sent: u64,
     ) -> Result<Self, Status> {
@@ -1157,6 +1170,19 @@ impl PeerState {
                 };
                 Ok(new_state)
             }
+            _ => {
+                let errmsg = format!("{} request last state proof", self);
+                Err(StatusCode::IncorrectLastState.with_context(errmsg))
+            }
+        }
+    }
+
+    fn replace_last_state_proof(
+        mut self,
+        new_request: ProveRequest,
+        new_when_sent: u64,
+    ) -> Result<Self, Status> {
+        match self {
             Self::RequestFirstLastStateProof {
                 ref mut request,
                 ref mut when_sent,
@@ -1172,7 +1198,7 @@ impl PeerState {
                 Ok(self)
             }
             _ => {
-                let errmsg = format!("{} request last state proof", self);
+                let errmsg = format!("{} replace last state proof", self);
                 Err(StatusCode::IncorrectLastState.with_context(errmsg))
             }
         }
@@ -1609,6 +1635,25 @@ impl Peers {
         Ok(())
     }
 
+    pub(crate) fn update_last_state_if_not_stale(
+        &self,
+        index: PeerIndex,
+        last_state: LastState,
+    ) -> Result<bool, Status> {
+        if let Some(mut peer) = self.inner.get_mut(&index) {
+            let (next_state, updated) = peer
+                .state
+                .take()
+                .receive_last_state_if_not_stale(last_state)?;
+            peer.state = next_state;
+            return Ok(updated);
+        }
+        Ok(false)
+    }
+
+    /// Starts a new in-flight `GetLastStateProof` request for `index`.
+    ///
+    /// Returns `StatusCode::IncorrectLastState` if another proof request is already active.
     pub fn update_prove_request(
         &self,
         index: PeerIndex,
@@ -1617,6 +1662,18 @@ impl Peers {
         if let Some(mut peer) = self.inner.get_mut(&index) {
             let now = unix_time_as_millis();
             peer.state = peer.state.take().request_last_state_proof(request, now)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn replace_prove_request(
+        &self,
+        index: PeerIndex,
+        request: ProveRequest,
+    ) -> Result<(), Status> {
+        if let Some(mut peer) = self.inner.get_mut(&index) {
+            let now = unix_time_as_millis();
+            peer.state = peer.state.take().replace_last_state_proof(request, now)?;
         }
         Ok(())
     }

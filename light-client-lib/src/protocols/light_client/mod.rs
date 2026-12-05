@@ -239,12 +239,9 @@ impl LightClientProtocol {
                 return Ok(false);
             }
 
-            // Skipped is the request is sent.
-            let is_requested = peer_state
-                .get_prove_request()
-                .map(|inner| inner.is_same_as(last_header))
-                .unwrap_or(false);
-            if is_requested {
+            // Wait for any in-flight proof request to settle before issuing another,
+            // preventing overlapping requests from racing out of phase on the wire.
+            if peer_state.get_prove_request().is_some() {
                 return Ok(false);
             }
 
@@ -345,16 +342,35 @@ impl LightClientProtocol {
         Ok(())
     }
 
-    /// Processes a new last state that received from a peer which has a fork chain.
+    /// Processes a new last state hint received from a peer without rewinding
+    /// past a higher-work state already observed from that peer.
     fn process_last_state(
         &self,
         peer_index: PeerIndex,
         last_header: VerifiableHeader,
     ) -> Result<(), Status> {
         self.check_verifiable_header(&last_header)?;
+        self.update_last_state_if_not_stale(peer_index, last_header)
+    }
+
+    fn update_last_state_if_not_stale(
+        &self,
+        peer_index: PeerIndex,
+        last_header: VerifiableHeader,
+    ) -> Result<(), Status> {
+        let block_number = last_header.header().number();
         let last_state = LastState::new(last_header);
-        trace!("peer {}: update last state", peer_index);
-        self.peers().update_last_state(peer_index, last_state)?;
+        if self
+            .peers()
+            .update_last_state_if_not_stale(peer_index, last_state)?
+        {
+            trace!("peer {}: update last state", peer_index);
+        } else {
+            debug!(
+                "peer {}: ignore stale last state hint for block#{}",
+                peer_index, block_number,
+            );
+        }
         Ok(())
     }
 
@@ -965,7 +981,7 @@ impl LightClientProtocol {
         }
     }
 
-    fn finish_genesis_recovery_attempt(&self, peer: PeerIndex) {
+    pub(crate) fn finish_genesis_recovery_attempt(&self, peer: PeerIndex) {
         self.peers.clear_continuity(peer);
         self.peers.clear_prove_request(peer);
         self.peers.clear_prove_state(peer);
@@ -981,6 +997,14 @@ impl LightClientProtocol {
                 self.peers.clear_continuity(peer);
                 continue;
             };
+            let has_prove_request = self
+                .peers
+                .get_state(&peer)
+                .and_then(|state| state.get_prove_request().cloned())
+                .is_some();
+            if current.get_blocks_proof_request().is_some() || has_prove_request {
+                continue;
+            }
             if previous != tip.calc_header_hash()
                 || !self
                     .peers
@@ -991,14 +1015,6 @@ impl LightClientProtocol {
                     })
             {
                 self.peers.clear_continuity(peer);
-                continue;
-            }
-            let has_prove_request = self
-                .peers
-                .get_state(&peer)
-                .and_then(|state| state.get_prove_request().cloned())
-                .is_some();
-            if current.get_blocks_proof_request().is_some() || has_prove_request {
                 continue;
             }
             if state.needs_genesis_bridge {
