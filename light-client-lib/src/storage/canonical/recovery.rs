@@ -10,15 +10,16 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     bind, finish_revision, initialize_index_format, member, meta, update_state, ASSOCIATION,
-    CONTEXT, INDEX_FORMAT, INDEX_UNCERTAIN, INDEX_WRITING, MEMBERS, RECOVERY_FORMAT, TRANSITION,
+    CONTEXT, INDEX_FORMAT, INDEX_UNCERTAIN, INDEX_WRITING, INDEX_WRITING_BLOCK,
+    INDEX_WRITING_REGISTRATION, MEMBERS, RECOVERY_FORMAT, TRANSITION,
 };
 use crate::error::{Error, Result};
 use crate::storage::{
     BatchWriter, KeyPrefix, LightClientStorage, ScriptStatus, SetScriptsCommand, StorageBackend,
 };
 
-const REGISTRATION: &str = "INDEX_REGISTRATION_V2";
-const REPAIR: &str = "INDEX_REPAIR_V2";
+pub(super) const REGISTRATION: &str = "INDEX_REGISTRATION_V2";
+pub(super) const REPAIR: &str = "INDEX_REPAIR_V2";
 pub(super) const ACCEPT: &str = "CHAIN_ACCEPT_V2";
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -82,7 +83,8 @@ pub(crate) fn register<S: LightClientStorage + ?Sized>(
 ) -> Result<()> {
     recover(storage)?;
     let prefix = meta(super::super::FILTER_SCRIPTS_KEY);
-    let interrupted_index = storage.get(meta(INDEX_WRITING))?.as_deref() == Some(&[1]);
+    let interrupted_index =
+        storage.get(meta(INDEX_WRITING))?.as_deref() == Some(&[INDEX_WRITING_BLOCK]);
     let mut rewinds = false;
     for script in &scripts {
         let mut key = prefix.clone();
@@ -168,7 +170,7 @@ pub(crate) fn register<S: LightClientStorage + ?Sized>(
     };
     let mut batch = storage.batch();
     batch.put(&meta(REGISTRATION), &encode(&intent)?);
-    batch.put(&meta(INDEX_WRITING), &[2]);
+    batch.put(&meta(INDEX_WRITING), &[INDEX_WRITING_REGISTRATION]);
     if let Some(bytes) = storage.get(meta(REPAIR))? {
         let mut repair: Repair = decode(&bytes)?;
         repair.targets.retain(|(key, _)| retained.contains(key));
@@ -606,7 +608,8 @@ pub(crate) fn recover<S: LightClientStorage + ?Sized>(storage: &S) -> Result<()>
     let registration = storage.get(meta(REGISTRATION))?;
     let damaged = storage.get(meta(TRANSITION))?.is_some()
         || storage.get(meta(INDEX_UNCERTAIN))?.is_some()
-        || (storage.get(meta(INDEX_WRITING))?.as_deref() == Some(&[2]) && registration.is_none());
+        || (storage.get(meta(INDEX_WRITING))?.as_deref() == Some(&[INDEX_WRITING_REGISTRATION])
+            && registration.is_none());
     if damaged {
         restart_repair(storage)?;
     } else if storage.get(meta(INDEX_FORMAT))?.as_deref() != Some(&[1])

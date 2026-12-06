@@ -139,9 +139,6 @@ impl<S: LightClientStorage + 'static> LightClientService<S> {
         after_cursor: Option<JsonBytes>,
     ) -> Result<Pagination<Cell>> {
         let scope = query_scope(&search_key);
-        let context = canonical::query_context_for(self.storage.as_ref(), &scope)?;
-        let query_error = Arc::new(Mutex::new(None));
-        let query_cache = Arc::new(Mutex::new(None));
         let (prefix, iter_start, iter_direction) = build_query_options(
             &search_key,
             KeyPrefix::CellLockScript,
@@ -168,6 +165,10 @@ impl<S: LightClientStorage + 'static> LightClientService<S> {
             filter_output_capacity_range,
             filter_block_range,
         ) = build_filter_options(search_key)?;
+
+        let context = canonical::query_context_for(self.storage.as_ref(), &scope)?;
+        let query_error = Arc::new(Mutex::new(None));
+        let query_cache = Arc::new(Mutex::new(None));
 
         // Use collect_iterator with custom logic
         let take_while_fn = Box::new(move |key: &[u8]| key.starts_with(&prefix));
@@ -330,9 +331,6 @@ impl<S: LightClientStorage + 'static> LightClientService<S> {
         after_cursor: Option<JsonBytes>,
     ) -> Result<Pagination<Tx>> {
         let scope = query_scope(&search_key);
-        let context = canonical::query_context_for(self.storage.as_ref(), &scope)?;
-        let query_error = Arc::new(Mutex::new(None));
-        let query_cache = Arc::new(Mutex::new(None));
         let (prefix, iter_start, iter_direction) = build_query_options(
             &search_key,
             KeyPrefix::TxLockScript,
@@ -365,6 +363,10 @@ impl<S: LightClientStorage + 'static> LightClientService<S> {
         } else {
             (None, None)
         };
+
+        let context = canonical::query_context_for(self.storage.as_ref(), &scope)?;
+        let query_error = Arc::new(Mutex::new(None));
+        let query_cache = Arc::new(Mutex::new(None));
 
         let filter_script_type = match search_key.script_type {
             ScriptType::Lock => ScriptType::Type,
@@ -569,9 +571,6 @@ impl<S: LightClientStorage + 'static> LightClientService<S> {
     /// the search criteria and returns the total along with current tip block info.
     pub fn get_cells_capacity(&self, search_key: SearchKey) -> Result<CellsCapacity> {
         let scope = query_scope(&search_key);
-        let context = canonical::query_context_for_capacity(self.storage.as_ref(), &scope)?;
-        let query_error = Arc::new(Mutex::new(None));
-        let query_cache = Arc::new(Mutex::new(None));
         let (prefix, iter_start, iter_direction) = build_query_options(
             &search_key,
             KeyPrefix::CellLockScript,
@@ -592,6 +591,10 @@ impl<S: LightClientStorage + 'static> LightClientService<S> {
             filter_output_capacity_range,
             filter_block_range,
         ) = build_filter_options(search_key)?;
+
+        let context = canonical::query_context_for_capacity(self.storage.as_ref(), &scope)?;
+        let query_error = Arc::new(Mutex::new(None));
+        let query_cache = Arc::new(Mutex::new(None));
 
         let take_while_fn = Box::new(move |key: &[u8]| key.starts_with(&prefix));
 
