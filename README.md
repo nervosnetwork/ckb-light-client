@@ -62,6 +62,10 @@ Set some scripts to filter
         "partial" - Update partial scripts with new scripts, non-exist scripts will be ignored
         "delete" - Delete scripts by `script` and `script_type`, the `block_number` field will be ignored
 
+    Validation rules for `"all"` and `"partial"` (violations return `-32602` `InvalidParams` without applying any of the submitted script edits):
+        - Duplicate entries for the same `(script, script_type)` within a single call cannot specify conflicting `block_number` values (applies to both newly registered and already registered scripts).
+        - For an already registered `(script, script_type)`, `block_number` cannot advance past the script's effective cursor — its current scanned cursor, or the lower of its stored cursor and saved replay floor while an interrupted block write is pending (doing so would skip unscanned blocks over existing indexed state). To reset an existing script to a higher start block, delete it with `"delete"` and re-register it.
+
 #### Returns
 
     null

@@ -1,5 +1,8 @@
 //! Durable intent and derived-index repair. Primary transactions/headers and
 //! user keys are never used as a source of canonical membership or deleted.
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+
 use ckb_types::{
     core::HeaderView,
     packed,
@@ -86,21 +89,55 @@ pub(crate) fn register<S: LightClientStorage + ?Sized>(
     let interrupted_index =
         storage.get(meta(INDEX_WRITING))?.as_deref() == Some(&[INDEX_WRITING_BLOCK]);
     let mut rewinds = false;
-    for script in &scripts {
-        let mut key = prefix.clone();
-        key.extend(script.script.as_slice());
-        key.push(u8::from(matches!(
-            script.script_type,
-            super::super::ScriptType::Type
-        )));
-        if let Some(cursor) = storage.get(key)? {
-            let cursor = cursor
-                .as_slice()
-                .try_into()
-                .map(u64::from_be_bytes)
-                .map_err(|_| Error::runtime("invalid registered cursor"))?;
-            rewinds |=
-                script.block_number < cursor && !matches!(command, SetScriptsCommand::Delete);
+    if !matches!(command, SetScriptsCommand::Delete) {
+        let mut seen_heights = HashMap::new();
+        for script in &scripts {
+            let mut scope = script.script.as_slice().to_vec();
+            scope.push(u8::from(matches!(
+                script.script_type,
+                super::super::ScriptType::Type
+            )));
+            let script_type = match script.script_type {
+                super::super::ScriptType::Lock => "lock",
+                super::super::ScriptType::Type => "type",
+            };
+            if let Some(&prev) = seen_heights.get(&scope) {
+                if prev != script.block_number {
+                    return Err(Error::config(format!(
+                        "conflicting duplicate block_number values ({prev} and {}) for {script_type} script {}",
+                        script.block_number,
+                        script.script.calc_script_hash()
+                    )));
+                }
+            } else {
+                seen_heights.insert(scope.clone(), script.block_number);
+            }
+
+            let mut key = prefix.clone();
+            key.extend_from_slice(&scope);
+            if let Some(cursor) = storage.get(key)? {
+                let cursor = cursor
+                    .as_slice()
+                    .try_into()
+                    .map(u64::from_be_bytes)
+                    .map_err(|_| Error::runtime("invalid registered cursor"))?;
+                let effective_cursor = if interrupted_index {
+                    cursor.min(script_replay_floor(storage, &scope)?)
+                } else {
+                    cursor
+                };
+                match script.block_number.cmp(&effective_cursor) {
+                    Ordering::Greater => {
+                        return Err(Error::config(format!(
+                            "cannot advance existing {script_type} script {} block_number from {effective_cursor} to {}; delete and re-register the script to reset its start block",
+                            script.script.calc_script_hash(),
+                            script.block_number
+                        )));
+                    }
+                    Ordering::Less => rewinds = true,
+                    Ordering::Equal => {}
+                }
+            }
         }
     }
     if interrupted_index {
@@ -253,7 +290,7 @@ fn replay_registration<S: LightClientStorage + ?Sized>(
             }
         }
     }
-    super::super::storage_trait::apply_filter_scripts(storage, scripts, command);
+    super::super::storage_trait::apply_filter_scripts(storage, scripts, command)?;
     complete_repair(storage)
 }
 
@@ -326,6 +363,22 @@ fn restart_repair<S: LightClientStorage + ?Sized>(storage: &S) -> Result<()> {
     repair.initialized = false;
     storage.put(meta(REPAIR), encode(&repair)?)
 }
+fn script_replay_floor<S: StorageBackend + ?Sized>(storage: &S, scope: &[u8]) -> Result<u64> {
+    let mut start_key = meta(super::super::FILTER_SCRIPT_STARTS_KEY);
+    start_key.extend_from_slice(scope);
+    Ok(storage
+        .get(start_key)?
+        .map(|bytes| {
+            bytes
+                .as_slice()
+                .try_into()
+                .map(u64::from_be_bytes)
+                .map_err(|_| Error::runtime("invalid repair replay floor"))
+        })
+        .transpose()?
+        .unwrap_or(0))
+}
+
 fn initialize_repair<S: LightClientStorage + ?Sized>(
     storage: &S,
     mut repair: Repair,
@@ -333,32 +386,17 @@ fn initialize_repair<S: LightClientStorage + ?Sized>(
     if repair.initialized {
         return Ok(());
     }
-    let registered: std::collections::HashSet<_> =
-        scan(storage, meta(super::super::FILTER_SCRIPTS_KEY))?
-            .into_iter()
-            .map(|row| row.key)
-            .collect();
+    let registered: HashSet<_> = scan(storage, meta(super::super::FILTER_SCRIPTS_KEY))?
+        .into_iter()
+        .map(|row| row.key)
+        .collect();
     repair.targets.retain(|(key, _)| registered.contains(key));
     let mut batch = storage.batch();
+    let scripts_prefix = meta(super::super::FILTER_SCRIPTS_KEY);
     for (key, _) in &repair.targets {
-        let scripts_prefix = meta(super::super::FILTER_SCRIPTS_KEY);
-        let starts_prefix = meta(super::super::FILTER_SCRIPT_STARTS_KEY);
         let replay_floor = key
             .get(scripts_prefix.len()..)
-            .map(|scope| {
-                let mut start_key = starts_prefix.clone();
-                start_key.extend_from_slice(scope);
-                storage.get(start_key)
-            })
-            .transpose()?
-            .flatten()
-            .map(|bytes| {
-                bytes
-                    .as_slice()
-                    .try_into()
-                    .map(u64::from_be_bytes)
-                    .map_err(|_| Error::runtime("invalid repair replay floor"))
-            })
+            .map(|scope| script_replay_floor(storage, scope))
             .transpose()?
             .unwrap_or(0);
         batch.put(key, &replay_floor.to_be_bytes());

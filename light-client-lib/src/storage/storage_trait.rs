@@ -108,9 +108,39 @@ pub trait LightClientStorage: StorageBackend {
             .collect()
     }
 
-    /// Update filter scripts
-    fn update_filter_scripts(&self, scripts: Vec<ScriptStatus>, command: SetScriptsCommand) {
+    /// Update filter scripts, returning [`crate::error::Error::Config`] on validation failure
+    /// (advancing an existing script past its current cursor — or `min(cursor, replay_floor)`
+    /// while an interrupted block write is pending — or passing conflicting duplicate heights
+    /// in one call) or a runtime/backend error when fallible catalog or recovery operations fail.
+    ///
+    /// # Panics
+    ///
+    /// Infallible [`LightClientStorage`] helpers invoked during crash recovery or block-`0`
+    /// indexing (such as [`Self::get_earliest_matched_blocks`],
+    /// [`Self::get_min_filtered_block_number`], [`Self::get_last_state`],
+    /// [`Self::get_genesis_block`], and [`Self::filter_block`]) can still panic on storage
+    /// errors or missing/corrupt records.
+    fn try_update_filter_scripts(
+        &self,
+        scripts: Vec<ScriptStatus>,
+        command: SetScriptsCommand,
+    ) -> crate::error::Result<()> {
         super::canonical::register(self, scripts, command)
+    }
+
+    /// Update filter scripts.
+    ///
+    /// # Panics
+    ///
+    /// Panics if registration validation fails (for example, advancing an existing script's
+    /// `block_number` past its current cursor — or `min(cursor, replay_floor)` while an
+    /// interrupted block write is pending — with `All` or `Partial`, or passing conflicting
+    /// duplicate heights in one call) or if a storage error occurs. Callers that handle
+    /// validation or fallible catalog/recovery errors should use
+    /// [`Self::try_update_filter_scripts`] instead (note that infallible recovery and
+    /// block-`0` indexing helpers can still panic there).
+    fn update_filter_scripts(&self, scripts: Vec<ScriptStatus>, command: SetScriptsCommand) {
+        self.try_update_filter_scripts(scripts, command)
             .expect("recover and register watched scripts");
     }
 
@@ -1050,36 +1080,30 @@ pub(super) fn apply_filter_scripts<S: LightClientStorage + ?Sized>(
     storage: &S,
     scripts: Vec<ScriptStatus>,
     command: SetScriptsCommand,
-) {
-    let can_filter_genesis =
-        super::canonical::begin_registration(storage).expect("begin watched registration");
+) -> crate::error::Result<()> {
+    let can_filter_genesis = super::canonical::begin_registration(storage)?;
     let mut should_filter_genesis_block = false;
     let mut batch = storage.batch();
     let key_prefix = Key::Meta(FILTER_SCRIPTS_KEY).into_vec();
     let script_start_prefix = Key::Meta(FILTER_SCRIPT_STARTS_KEY).into_vec();
     let key_prefix_for_scan = key_prefix.clone();
-    let existing_rows = storage
-        .try_collect_iterator(
-            IteratorStart::From(key_prefix.clone()),
-            IteratorDirection::Forward,
-            Box::new(move |key| key.starts_with(&key_prefix_for_scan)),
-            Box::new(|_, value| Some(value.to_vec())),
-            usize::MAX,
-        )
-        .expect("registration script scan");
+    let existing_rows = storage.try_collect_iterator(
+        IteratorStart::From(key_prefix.clone()),
+        IteratorDirection::Forward,
+        Box::new(move |key| key.starts_with(&key_prefix_for_scan)),
+        Box::new(|_, value| Some(value.to_vec())),
+        usize::MAX,
+    )?;
     let mut existing_starts = HashMap::new();
     for row in &existing_rows {
         let scope = row.key[key_prefix.len()..].to_vec();
         let mut start_key = script_start_prefix.clone();
         start_key.extend_from_slice(&scope);
-        let start = storage
-            .get(start_key)
-            .expect("registration height read")
-            .and_then(|bytes| {
-                <[u8; 8]>::try_from(bytes.as_slice())
-                    .ok()
-                    .map(u64::from_be_bytes)
-            });
+        let start = storage.get(start_key)?.and_then(|bytes| {
+            <[u8; 8]>::try_from(bytes.as_slice())
+                .ok()
+                .map(u64::from_be_bytes)
+        });
         existing_starts.insert(scope, start);
     }
     let mut start_updates = HashMap::new();
@@ -1102,7 +1126,7 @@ pub(super) fn apply_filter_scripts<S: LightClientStorage + ?Sized>(
     }
 
     let remove_script_rows =
-        |script: &packed::Script, script_type: ScriptType| {
+        |script: &packed::Script, script_type: ScriptType| -> crate::error::Result<Vec<Vec<u8>>> {
             let raw = super::extract_raw_data(script);
             let (cell_prefix, tx_prefix) = match script_type {
                 ScriptType::Lock => (
@@ -1120,20 +1144,18 @@ pub(super) fn apply_filter_scripts<S: LightClientStorage + ?Sized>(
                 prefix.extend_from_slice(&raw);
                 let select = prefix.clone();
                 let row_prefix = select.clone();
-                let rows = storage
-                    .try_collect_iterator(
-                        IteratorStart::From(prefix),
-                        IteratorDirection::Forward,
-                        Box::new(move |key| key.starts_with(&row_prefix)),
-                        Box::new(|_, value| Some(value.to_vec())),
-                        usize::MAX,
-                    )
-                    .expect("derived script row scan");
+                let rows = storage.try_collect_iterator(
+                    IteratorStart::From(prefix),
+                    IteratorDirection::Forward,
+                    Box::new(move |key| key.starts_with(&row_prefix)),
+                    Box::new(|_, value| Some(value.to_vec())),
+                    usize::MAX,
+                )?;
                 selected.extend(rows.into_iter().filter_map(|row| {
                     (row.key.len() == select.len() + suffix_len).then_some(row.key)
                 }));
             }
-            selected
+            Ok(selected)
         };
 
     match command {
@@ -1159,7 +1181,7 @@ pub(super) fn apply_filter_scripts<S: LightClientStorage + ?Sized>(
                             } else {
                                 ScriptType::Lock
                             },
-                        ) {
+                        )? {
                             batch.delete(&key);
                         }
                     }
@@ -1209,7 +1231,7 @@ pub(super) fn apply_filter_scripts<S: LightClientStorage + ?Sized>(
                         ScriptType::Lock => ScriptType::Lock,
                         ScriptType::Type => ScriptType::Type,
                     },
-                ) {
+                )? {
                     batch.delete(&key);
                 }
                 let scope = [
@@ -1233,10 +1255,50 @@ pub(super) fn apply_filter_scripts<S: LightClientStorage + ?Sized>(
         batch.put(&key, &start.to_be_bytes());
     }
 
-    batch.commit().expect("batch commit should be ok");
+    batch.commit()?;
 
-    storage.update_min_filtered_block_number_by_scripts();
-    storage.clear_matched_blocks();
+    let min_prefix = Key::Meta(FILTER_SCRIPTS_KEY).into_vec();
+    let min_prefix_clone = min_prefix.clone();
+    let script_rows = storage.try_collect_iterator(
+        IteratorStart::From(min_prefix),
+        IteratorDirection::Forward,
+        Box::new(move |key| key.starts_with(&min_prefix_clone)),
+        Box::new(|_, value| Some(value.to_vec())),
+        usize::MAX,
+    )?;
+    let min_block_number = script_rows
+        .into_iter()
+        .map(|kv| {
+            kv.value
+                .as_slice()
+                .try_into()
+                .map(BlockNumber::from_be_bytes)
+                .map_err(|_| crate::error::Error::runtime("invalid stored BlockNumber"))
+        })
+        .collect::<crate::error::Result<Vec<_>>>()?
+        .into_iter()
+        .min();
+    if let Some(n) = min_block_number {
+        storage.put(
+            Key::Meta(MIN_FILTERED_BLOCK_NUMBER).into_vec(),
+            n.to_le_bytes().to_vec(),
+        )?;
+    }
+
+    let matched_prefix = Key::Meta(MATCHED_FILTER_BLOCKS_KEY).into_vec();
+    let matched_prefix_clone = matched_prefix.clone();
+    let matched_rows = storage.try_collect_iterator(
+        IteratorStart::From(matched_prefix),
+        IteratorDirection::Forward,
+        Box::new(move |key| key.starts_with(&matched_prefix_clone)),
+        Box::new(|_, value| Some(value.to_vec())),
+        usize::MAX,
+    )?;
+    let mut clear_batch = storage.batch();
+    for kv in matched_rows {
+        clear_batch.delete(&kv.key);
+    }
+    clear_batch.commit()?;
 
     // Interrupted rollback fences every membership read, including genesis.
     // Keep the registration and uncertainty without attempting fenced indexing.
@@ -1244,5 +1306,6 @@ pub(super) fn apply_filter_scripts<S: LightClientStorage + ?Sized>(
         let block = storage.get_genesis_block();
         storage.filter_block(block);
     }
-    super::canonical::finish_registration(storage).expect("finish watched registration");
+    super::canonical::finish_registration(storage)?;
+    Ok(())
 }

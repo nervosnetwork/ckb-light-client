@@ -205,7 +205,11 @@ try{
  const scriptRow=(await rows()).find(r=>r.key[0]===224&&new TextDecoder().decode(new Uint8Array(r.key.slice(1,15)))==='FILTER_SCRIPTS');
  check(!!scriptRow,'locate saved watched cursor');
  await mutate([['put',scriptRow.key,[0,0,0,0,0,0,0,2]],['put',meta('CHAIN_TRANSITION_V1'),[1]]]);
- await start();await fail_closed('bare legacy rollback requires coverage repair');await client.setScripts([{script,scriptType:'lock',blockNumber:2n}],LightClientSetScriptsCommand.Partial);await fail_closed('registration start height cannot certify repaired coverage');await stop();
+ await start();await fail_closed('bare legacy rollback requires coverage repair');
+ let rejection_error=null;
+ try{await client.setScripts([{script,scriptType:'lock',blockNumber:2n}],LightClientSetScriptsCommand.Partial);}catch(error){rejection_error=String(error);}
+ check(rejection_error!==null&&rejection_error.includes('cannot advance existing'),'registration start height past cursor is rejected with diagnostic');
+ await fail_closed('registration start height cannot certify repaired coverage');await stop();
  check((await raw('INDEX_REPAIR_V2'))?.length>0,'bare transition becomes durable in-place repair');
  check(await raw('INDEX_ASSOCIATIONS_V1')===undefined,'unrestored historical coverage is not marked migrated');
  await start();await fail_closed('repeated bare-marker repair');await stop();
