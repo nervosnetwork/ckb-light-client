@@ -1,13 +1,14 @@
 //! Backend-only contracts; these fixtures do not rely on canonical-state metadata.
 #![cfg(not(target_arch = "wasm32"))]
+use std::sync::{Arc, Barrier};
+
 use ckb_light_client_lib::{
-    error::Result,
+    error::{Error, Result},
     storage::{
-        BatchWriter, FilterMapFn, IteratorDirection, IteratorStart, KVPair, Storage,
+        BatchWriter, FilterMapFn, IteratorDirection, IteratorStart, KVPair, ScanControl, Storage,
         StorageBackend, TakeWhileFn,
     },
 };
-use std::sync::{Arc, Barrier};
 
 fn maintainer_boundaries(checked: bool) {
     let directory = tempfile::tempdir().unwrap();
@@ -576,6 +577,12 @@ fn legacy_backend_compiles_and_new_operations_fail_explicitly() {
         .to_string()
         .contains("unsupported"));
     assert!(backend
+        .open_read_snapshot()
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("unsupported"));
+    assert!(backend
         .try_collect_iterator(
             IteratorStart::From(vec![]),
             IteratorDirection::Forward,
@@ -587,4 +594,246 @@ fn legacy_backend_compiles_and_new_operations_fail_explicitly() {
         .unwrap()
         .to_string()
         .contains("unsupported"));
+}
+
+#[test]
+fn read_snapshot_pins_point_in_time_across_get_get_many_and_reentrant_scan() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = Storage::new(directory.path());
+
+    // Pin a snapshot on an empty database before any write happens.
+    let empty_snapshot = storage.open_read_snapshot().unwrap();
+    let mut seed = storage.batch();
+    seed.put(b"p/1", b"v1");
+    seed.put(b"p/2", b"v1");
+    seed.put(b"aux", b"gen1");
+    seed.commit().unwrap();
+
+    assert_eq!(empty_snapshot.get(b"p/1").unwrap(), None);
+    let mut empty_seen = Vec::new();
+    empty_snapshot
+        .scan(
+            &IteratorStart::From(b"p/".to_vec()),
+            IteratorDirection::Forward,
+            Some(b"p/"),
+            &mut |key, _| {
+                empty_seen.push(key.to_vec());
+                Ok(ScanControl::Continue)
+            },
+        )
+        .unwrap();
+    assert!(empty_seen.is_empty());
+    drop(empty_snapshot);
+
+    // Pin a snapshot at generation 1, then commit generation 2 before issuing any read.
+    let snapshot = storage.open_read_snapshot().unwrap();
+    let mut update = storage.batch();
+    update.put(b"p/1", b"v2");
+    update.put(b"p/2", b"v2");
+    update.put(b"p/3", b"v2");
+    update.put(b"aux", b"gen2");
+    update.commit().unwrap();
+
+    assert_eq!(snapshot.get(b"p/1").unwrap(), Some(b"v1".to_vec()));
+    assert_eq!(
+        snapshot
+            .get_many(&[b"p/1".to_vec(), b"p/3".to_vec(), b"aux".to_vec()])
+            .unwrap(),
+        vec![Some(b"v1".to_vec()), None, Some(b"gen1".to_vec())]
+    );
+
+    // Re-entrant point reads inside scan visitor must observe the exact same snapshot.
+    let mut visited = Vec::new();
+    snapshot
+        .scan(
+            &IteratorStart::From(b"p/".to_vec()),
+            IteratorDirection::Forward,
+            Some(b"p/"),
+            &mut |key, value| {
+                let aux = snapshot.get(b"aux")?;
+                visited.push((key.to_vec(), value.to_vec(), aux));
+                Ok(ScanControl::Continue)
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        visited,
+        vec![
+            (b"p/1".to_vec(), b"v1".to_vec(), Some(b"gen1".to_vec())),
+            (b"p/2".to_vec(), b"v1".to_vec(), Some(b"gen1".to_vec())),
+        ]
+    );
+    drop(snapshot);
+
+    // A fresh snapshot sees generation 2.
+    let latest = storage.open_read_snapshot().unwrap();
+    assert_eq!(latest.get(b"p/3").unwrap(), Some(b"v2".to_vec()));
+    assert_eq!(latest.get(b"aux").unwrap(), Some(b"gen2".to_vec()));
+}
+
+#[test]
+fn read_snapshot_scan_bounds_early_break_and_visitor_errors() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = Storage::new(directory.path());
+    let mut batch = storage.batch();
+    batch.put(b"a/0", b"0");
+    for index in 0u8..20 {
+        batch.put(&[b'b', b'/', index], &[index]);
+    }
+    batch.put(b"c/0", b"0");
+    batch.put(&[0xff, 0x01], b"hi1");
+    batch.put(&[0xff, 0x02], b"hi2");
+    batch.commit().unwrap();
+
+    let snapshot = storage.open_read_snapshot().unwrap();
+
+    // Forward prefix scan with early Break visits only the requested 3 rows.
+    let mut forward = Vec::new();
+    snapshot
+        .scan(
+            &IteratorStart::From(b"b/".to_vec()),
+            IteratorDirection::Forward,
+            Some(b"b/"),
+            &mut |key, _| {
+                forward.push(key.to_vec());
+                if forward.len() == 3 {
+                    Ok(ScanControl::Break)
+                } else {
+                    Ok(ScanControl::Continue)
+                }
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        forward,
+        vec![
+            vec![b'b', b'/', 0],
+            vec![b'b', b'/', 1],
+            vec![b'b', b'/', 2]
+        ]
+    );
+
+    // Reverse prefix scan with exclusive After on an existing and absent key.
+    let mut reverse = Vec::new();
+    snapshot
+        .scan(
+            &IteratorStart::After(vec![b'b', b'/', 2]),
+            IteratorDirection::Reverse,
+            Some(b"b/"),
+            &mut |key, _| {
+                reverse.push(key.to_vec());
+                Ok(ScanControl::Continue)
+            },
+        )
+        .unwrap();
+    assert_eq!(reverse, vec![vec![b'b', b'/', 1], vec![b'b', b'/', 0]]);
+
+    // Starting outside the prefix immediately yields zero rows.
+    let mut outside = Vec::new();
+    snapshot
+        .scan(
+            &IteratorStart::From(b"a/0".to_vec()),
+            IteratorDirection::Forward,
+            Some(b"b/"),
+            &mut |key, _| {
+                outside.push(key.to_vec());
+                Ok(ScanControl::Continue)
+            },
+        )
+        .unwrap();
+    assert!(outside.is_empty());
+
+    // All-0xFF prefix edge case (prefix_upper_bound == None).
+    let mut ff_keys = Vec::new();
+    snapshot
+        .scan(
+            &IteratorStart::From(vec![0xff]),
+            IteratorDirection::Forward,
+            Some(&[0xff]),
+            &mut |key, _| {
+                ff_keys.push(key.to_vec());
+                Ok(ScanControl::Continue)
+            },
+        )
+        .unwrap();
+    assert_eq!(ff_keys, vec![vec![0xff, 0x01], vec![0xff, 0x02]]);
+
+    // Visitor errors abort immediately and propagate cleanly.
+    let mut seen_before_err = 0usize;
+    let err = snapshot
+        .scan(
+            &IteratorStart::From(b"b/".to_vec()),
+            IteratorDirection::Forward,
+            Some(b"b/"),
+            &mut |_, _| {
+                seen_before_err += 1;
+                if seen_before_err == 2 {
+                    Err(Error::runtime("visitor abort"))
+                } else {
+                    Ok(ScanControl::Continue)
+                }
+            },
+        )
+        .expect_err("visitor error must propagate");
+    assert_eq!(seen_before_err, 2);
+    assert!(err.to_string().contains("visitor abort"));
+}
+
+#[test]
+fn read_snapshot_supports_concurrent_readers_and_writers() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = Storage::new(directory.path());
+    let mut init = storage.batch();
+    init.put(b"pair/a", &0u64.to_be_bytes());
+    init.put(b"pair/b", &0u64.to_be_bytes());
+    init.commit().unwrap();
+
+    // 6 concurrent readers (> SQLite idle pool size 4) + 1 writer committing 60 generations.
+    let barrier = Arc::new(Barrier::new(7));
+    let mut handles = Vec::new();
+    for _ in 0..6 {
+        let storage = storage.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for _ in 0..40 {
+                let snapshot = storage.open_read_snapshot().unwrap();
+                let a = snapshot.get(b"pair/a").unwrap().unwrap();
+                let mut b_from_scan = None;
+                snapshot
+                    .scan(
+                        &IteratorStart::From(b"pair/b".to_vec()),
+                        IteratorDirection::Forward,
+                        Some(b"pair/b"),
+                        &mut |_, value| {
+                            b_from_scan = Some(value.to_vec());
+                            Ok(ScanControl::Break)
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(
+                    Some(a),
+                    b_from_scan,
+                    "read snapshot must never mix generations between get and scan"
+                );
+            }
+        }));
+    }
+
+    let writer_storage = storage.clone();
+    let writer_barrier = Arc::clone(&barrier);
+    let writer = std::thread::spawn(move || {
+        writer_barrier.wait();
+        for generation in 1u64..=60 {
+            let mut batch = writer_storage.batch();
+            batch.put(b"pair/a", &generation.to_be_bytes());
+            batch.put(b"pair/b", &generation.to_be_bytes());
+            batch.commit().unwrap();
+        }
+    });
+
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    writer.join().unwrap();
 }

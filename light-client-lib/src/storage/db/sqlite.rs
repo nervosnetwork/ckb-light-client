@@ -1,10 +1,11 @@
 // SQLite storage backend for CKB Light Client
 // This implementation provides the same interface as RocksDB but uses SQLite as the underlying storage
 
-use super::super::backend::{BatchWriter, FilterMapFn, StorageBackend, TakeWhileFn};
-use super::super::storage_trait::LightClientStorage;
-use super::iterator::{IteratorDirection, IteratorStart, KVPair};
-use crate::error::Result;
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
 use ckb_types::{
     core::{
         cell::{CellMeta, CellProvider, CellStatus},
@@ -13,16 +14,22 @@ use ckb_types::{
     packed::{CellOutput, OutPoint},
     prelude::*,
 };
-use rusqlite::{Connection, OpenFlags};
-use std::{
-    path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+
+use super::super::backend::{
+    prefix_upper_bound, BatchWriter, FilterMapFn, ReadSnapshot, ScanControl, ScanVisitor,
+    StorageBackend, TakeWhileFn,
 };
+use super::super::storage_trait::LightClientStorage;
+use super::iterator::{IteratorDirection, IteratorStart, KVPair};
+use crate::error::Result;
+
+const MAX_IDLE_READ_CONNS: usize = 4;
 
 #[derive(Clone)]
 pub struct Storage {
     pub(crate) conn: Arc<Mutex<Connection>>,
-    read_conn: Arc<Mutex<Connection>>,
+    read_pool: Arc<Mutex<Vec<Connection>>>,
     db_path: Arc<PathBuf>,
 }
 
@@ -51,7 +58,7 @@ impl Storage {
 
         Self {
             conn: Arc::new(Mutex::new(conn)),
-            read_conn: Arc::new(Mutex::new(read_conn)),
+            read_pool: Arc::new(Mutex::new(vec![read_conn])),
             db_path: Arc::new(db_path),
         }
     }
@@ -73,43 +80,29 @@ impl Storage {
         Ok(conn)
     }
 
-    fn run_iterator_query(
-        conn: &mut Connection,
-        start: &IteratorStart,
-        direction: IteratorDirection,
-        take_while_fn: TakeWhileFn,
-        filter_map_fn: FilterMapFn,
-        limit: usize,
-    ) -> Result<Vec<KVPair>> {
-        let transaction = conn.transaction()?;
-        let (order, comparison) = match (direction, start.should_skip_first()) {
-            (IteratorDirection::Forward, false) => ("ASC", ">="),
-            (IteratorDirection::Forward, true) => ("ASC", ">"),
-            (IteratorDirection::Reverse, false) => ("DESC", "<="),
-            (IteratorDirection::Reverse, true) => ("DESC", "<"),
+    fn checkout_read_connection(&self) -> Result<Connection> {
+        if self.conn.is_poisoned() {
+            return Err(crate::error::Error::runtime("poisoned database lock"));
+        }
+        let pooled = {
+            let mut pool = self
+                .read_pool
+                .lock()
+                .map_err(|_| crate::error::Error::runtime("poisoned database lock"))?;
+            pool.pop()
         };
-        let mut statement = transaction.prepare(&format!(
-            "SELECT key, value FROM kv_store WHERE key {comparison} ? ORDER BY key {order}"
-        ))?;
-        let mut query = statement.query(rusqlite::params![start.key()])?;
-        let mut result = Vec::new();
-        while let Some(row) = query.next()? {
-            let key: Vec<u8> = row.get(0)?;
-            if !take_while_fn(&key) {
-                break;
-            }
-            let value: Vec<u8> = row.get(1)?;
-            if let Some(mapped) = filter_map_fn(&key, &value) {
-                result.push(KVPair { key, value: mapped });
-                if result.len() == limit {
-                    break;
-                }
+        match pooled {
+            Some(conn) => Ok(conn),
+            None => Self::open_read_connection(&self.db_path),
+        }
+    }
+
+    fn return_read_connection(&self, conn: Connection) {
+        if let Ok(mut pool) = self.read_pool.lock() {
+            if pool.len() < MAX_IDLE_READ_CONNS {
+                pool.push(conn);
             }
         }
-        drop(query);
-        drop(statement);
-        transaction.commit()?;
-        Ok(result)
     }
 
     fn init_schema(conn: &Connection) -> Result<()> {
@@ -218,6 +211,96 @@ impl BatchWriter for Batch {
     }
 }
 
+struct SqliteReadSnapshot<'a> {
+    pool: &'a Mutex<Vec<Connection>>,
+    conn: Option<Connection>,
+}
+
+impl SqliteReadSnapshot<'_> {
+    fn conn(&self) -> &Connection {
+        self.conn
+            .as_ref()
+            .expect("sqlite read snapshot connection active")
+    }
+}
+
+impl Drop for SqliteReadSnapshot<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            if conn.execute_batch("ROLLBACK").is_ok() {
+                if let Ok(mut pool) = self.pool.lock() {
+                    if pool.len() < MAX_IDLE_READ_CONNS {
+                        pool.push(conn);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl ReadSnapshot for SqliteReadSnapshot<'_> {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let mut statement = self
+            .conn()
+            .prepare_cached("SELECT value FROM kv_store WHERE key = ?")?;
+        statement
+            .query_row(rusqlite::params![key], |row| row.get::<_, Vec<u8>>(0))
+            .optional()
+            .map_err(Into::into)
+    }
+
+    fn scan(
+        &self,
+        start: &IteratorStart,
+        direction: IteratorDirection,
+        prefix: Option<&[u8]>,
+        visitor: &mut ScanVisitor<'_>,
+    ) -> Result<()> {
+        let (order, comparison) = match (direction, start.should_skip_first()) {
+            (IteratorDirection::Forward, false) => ("ASC", ">="),
+            (IteratorDirection::Forward, true) => ("ASC", ">"),
+            (IteratorDirection::Reverse, false) => ("DESC", "<="),
+            (IteratorDirection::Reverse, true) => ("DESC", "<"),
+        };
+        let bound = match (direction, prefix) {
+            (IteratorDirection::Forward, Some(prefix)) => {
+                prefix_upper_bound(prefix).map(|upper| ("<", upper))
+            }
+            (IteratorDirection::Reverse, Some(prefix)) if !prefix.is_empty() => {
+                Some((">=", prefix.to_vec()))
+            }
+            _ => None,
+        };
+        let mut statement = if let Some((bound_op, _)) = &bound {
+            self.conn().prepare(&format!(
+                "SELECT key, value FROM kv_store WHERE key {comparison} ? AND key {bound_op} ? ORDER BY key {order}"
+            ))?
+        } else {
+            self.conn().prepare(&format!(
+                "SELECT key, value FROM kv_store WHERE key {comparison} ? ORDER BY key {order}"
+            ))?
+        };
+        let mut rows = if let Some((_, bound_key)) = &bound {
+            statement.query(rusqlite::params![start.key(), bound_key.as_slice()])?
+        } else {
+            statement.query(rusqlite::params![start.key()])?
+        };
+        while let Some(row) = rows.next()? {
+            let key: Vec<u8> = row.get(0)?;
+            if let Some(prefix) = prefix {
+                if !key.starts_with(prefix) {
+                    break;
+                }
+            }
+            let value: Vec<u8> = row.get(1)?;
+            if matches!(visitor(&key, &value)?, ScanControl::Break) {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
 // Implementation of StorageBackend trait for SQLite
 impl StorageBackend for Storage {
     type Batch = Batch;
@@ -231,7 +314,7 @@ impl StorageBackend for Storage {
             .lock()
             .map_err(|_| crate::error::Error::runtime("poisoned database lock"))?;
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-        if let Some(upper) = super::super::backend::prefix_upper_bound(&prefix) {
+        if let Some(upper) = prefix_upper_bound(&prefix) {
             let mut statement = conn.prepare(
                 "SELECT key, value FROM kv_store WHERE key >= ? AND key < ? ORDER BY key ASC LIMIT ?",
             )?;
@@ -259,27 +342,26 @@ impl StorageBackend for Storage {
     }
 
     fn get_many(&self, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
-        use rusqlite::OptionalExtension;
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| crate::error::Error::runtime("poisoned database lock"))?;
-        let transaction = conn.unchecked_transaction()?;
-        let values = keys
-            .iter()
-            .map(|key| {
-                transaction
-                    .query_row(
-                        "SELECT value FROM kv_store WHERE key = ?",
-                        rusqlite::params![key],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(Into::into)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        transaction.commit()?;
-        Ok(values)
+        self.open_read_snapshot()?.get_many(keys)
+    }
+
+    fn open_read_snapshot(&self) -> Result<Box<dyn ReadSnapshot + '_>> {
+        let conn = self.checkout_read_connection()?;
+        // Begin a deferred read transaction and issue a minimal B-tree read so
+        // SQLite pins the WAL read mark immediately at open_read_snapshot() time.
+        if let Err(err) = conn.execute_batch("BEGIN DEFERRED").and_then(|()| {
+            conn.query_row("SELECT 1 FROM kv_store LIMIT 1", [], |_| Ok(()))
+                .optional()
+                .map(|_| ())
+        }) {
+            let _ = conn.execute_batch("ROLLBACK");
+            self.return_read_connection(conn);
+            return Err(err.into());
+        }
+        Ok(Box::new(SqliteReadSnapshot {
+            pool: &self.read_pool,
+            conn: Some(conn),
+        }))
     }
 
     fn try_collect_iterator(
@@ -293,36 +375,24 @@ impl StorageBackend for Storage {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        if self.conn.is_poisoned() {
-            return Err(crate::error::Error::runtime("poisoned database lock"));
-        }
-        // Stream from a dedicated WAL read-only connection so one scan holds a
-        // single consistent SQLite snapshot without locking `self.conn` (allowing
-        // `filter_map_fn` to call `self.get`/`self.put` without deadlocking).
-        match self.read_conn.try_lock() {
-            Ok(mut read_conn) => Self::run_iterator_query(
-                &mut read_conn,
-                &start,
-                direction,
-                take_while_fn,
-                filter_map_fn,
-                limit,
-            ),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                let mut fallback = Self::open_read_connection(&self.db_path)?;
-                Self::run_iterator_query(
-                    &mut fallback,
-                    &start,
-                    direction,
-                    take_while_fn,
-                    filter_map_fn,
-                    limit,
-                )
+        let snapshot = self.open_read_snapshot()?;
+        let mut result = Vec::new();
+        snapshot.scan(&start, direction, None, &mut |key, value| {
+            if !take_while_fn(key) {
+                return Ok(ScanControl::Break);
             }
-            Err(std::sync::TryLockError::Poisoned(_)) => {
-                Err(crate::error::Error::runtime("poisoned database lock"))
+            if let Some(mapped) = filter_map_fn(key, value) {
+                result.push(KVPair {
+                    key: key.to_vec(),
+                    value: mapped,
+                });
+                if result.len() == limit {
+                    return Ok(ScanControl::Break);
+                }
             }
-        }
+            Ok(ScanControl::Continue)
+        })?;
+        Ok(result)
     }
 
     fn get(&self, key: Vec<u8>) -> Result<Option<Vec<u8>>> {
@@ -485,6 +555,7 @@ mod checked_read_tests {
         .join()
         .is_err());
         assert!(storage.get_many(&[vec![1]]).is_err());
+        assert!(storage.open_read_snapshot().is_err());
         assert!(storage
             .try_collect_iterator(
                 IteratorStart::From(vec![]),

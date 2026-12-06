@@ -1011,3 +1011,108 @@ async fn key_scans_share_exclusive_bounds_and_preserve_legacy_advance_prefix() {
     }
     remove(db, &name).await;
 }
+
+#[wasm_bindgen_test]
+async fn scan_page_paginates_by_limit_max_bytes_prefix_and_direction() {
+    let name = database_name();
+    let db = open_database(&name).await.unwrap();
+    batch(
+        &db,
+        vec![
+            put(b"a/0", b"x"),
+            put(b"p/1", b"aaaa"),
+            put(b"p/2", b"bbbb"),
+            put(b"p/3", b"cccccccc"),
+            put(b"q/1", b"y"),
+        ],
+    )
+    .await
+    .unwrap();
+
+    // Forward prefix scan limited to 2 rows per page.
+    let first = handle_db_command(
+        &db,
+        STORE_NAME,
+        DbCommandRequest::ScanPage {
+            start: IteratorStart::From(b"p/".to_vec()),
+            direction: IteratorDirection::Forward,
+            prefix: Some(b"p/".to_vec()),
+            limit: 2,
+            max_bytes: 1024,
+        },
+        |_| true,
+        |_, _, _| async { None },
+        None,
+    )
+    .await
+    .unwrap();
+    let last_key = match first {
+        DbCommandResponse::ScanPage { kvs, has_more } => {
+            assert!(has_more);
+            assert_eq!(
+                kvs.iter().map(|kv| kv.key.as_slice()).collect::<Vec<_>>(),
+                vec![b"p/1".as_slice(), b"p/2".as_slice()]
+            );
+            kvs.last().unwrap().key.clone()
+        }
+        other => panic!("unexpected ScanPage response: {other:?}"),
+    };
+
+    // Second page continues after p/2 and stops at prefix boundary with has_more=false.
+    let second = handle_db_command(
+        &db,
+        STORE_NAME,
+        DbCommandRequest::ScanPage {
+            start: IteratorStart::After(last_key),
+            direction: IteratorDirection::Forward,
+            prefix: Some(b"p/".to_vec()),
+            limit: 2,
+            max_bytes: 1024,
+        },
+        |_| true,
+        |_, _, _| async { None },
+        None,
+    )
+    .await
+    .unwrap();
+    match second {
+        DbCommandResponse::ScanPage { kvs, has_more } => {
+            assert!(!has_more);
+            assert_eq!(
+                kvs.iter().map(|kv| kv.key.as_slice()).collect::<Vec<_>>(),
+                vec![b"p/3".as_slice()]
+            );
+        }
+        other => panic!("unexpected ScanPage response: {other:?}"),
+    }
+
+    // Soft max_bytes cap always yields at least 1 row even when row exceeds max_bytes.
+    let capped = handle_db_command(
+        &db,
+        STORE_NAME,
+        DbCommandRequest::ScanPage {
+            start: IteratorStart::From(b"p/3".to_vec()),
+            direction: IteratorDirection::Reverse,
+            prefix: Some(b"p/".to_vec()),
+            limit: 10,
+            max_bytes: 4,
+        },
+        |_| true,
+        |_, _, _| async { None },
+        None,
+    )
+    .await
+    .unwrap();
+    match capped {
+        DbCommandResponse::ScanPage { kvs, has_more } => {
+            assert!(has_more);
+            assert_eq!(
+                kvs.iter().map(|kv| kv.key.as_slice()).collect::<Vec<_>>(),
+                vec![b"p/3".as_slice()]
+            );
+        }
+        other => panic!("unexpected ScanPage response: {other:?}"),
+    }
+
+    remove(db, &name).await;
+}

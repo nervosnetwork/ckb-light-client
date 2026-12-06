@@ -14,6 +14,55 @@ pub type TakeWhileFn = Box<dyn Fn(&[u8]) -> bool + Send + 'static>;
 /// Unified to (key, value) signature for consistency across all backends
 pub type FilterMapFn = Box<dyn Fn(&[u8], &[u8]) -> Option<Vec<u8>> + Send + 'static>;
 
+/// Control signal returned by a streaming scan visitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanControl {
+    /// Continue scanning subsequent rows.
+    Continue,
+    /// Stop scanning immediately without error.
+    Break,
+}
+
+/// Visitor callback invoked for each row during [`ReadSnapshot::scan`].
+pub type ScanVisitor<'a> = dyn FnMut(&[u8], &[u8]) -> Result<ScanControl> + 'a;
+
+/// Point-in-time, read-only view over a storage backend.
+///
+/// Every [`Self::get`], [`Self::get_many`], and [`Self::scan`] invoked through the
+/// same `ReadSnapshot` observes the exact same database snapshot pinned when
+/// [`StorageBackend::open_read_snapshot`] returned, without holding write locks.
+/// Visitors passed to [`Self::scan`] may issue point reads against the same snapshot.
+pub trait ReadSnapshot {
+    /// Read a single key from this snapshot.
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>>;
+
+    /// Read multiple keys from this snapshot, preserving input order, duplicates,
+    /// and missing entries.
+    fn get_many(&self, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
+        keys.iter().map(|key| self.get(key)).collect()
+    }
+
+    /// Stream key-value pairs in `direction` starting at `start`.
+    ///
+    /// - `start`: [`IteratorStart::From`] is inclusive; [`IteratorStart::After`]
+    ///   excludes only the supplied key itself, even if it is absent.
+    /// - `prefix`: when `Some(prefix)`, scanning stops immediately upon encountering
+    ///   a key that does not start with `prefix`.
+    /// - `visitor`: invoked for each matching row with `(key, value)`. Returning
+    ///   `Ok(ScanControl::Break)` stops scanning immediately and returns `Ok(())`;
+    ///   returning `Err(err)` aborts immediately and propagates `err`.
+    ///
+    /// Visitors may call [`Self::get`] or [`Self::get_many`] on this same snapshot,
+    /// and must not open a nested [`StorageBackend::open_read_snapshot`].
+    fn scan(
+        &self,
+        start: &IteratorStart,
+        direction: IteratorDirection,
+        prefix: Option<&[u8]>,
+        visitor: &mut ScanVisitor<'_>,
+    ) -> Result<()>;
+}
+
 /// Trait for batch write operations
 ///
 /// Each storage backend provides its own implementation of this trait.
@@ -102,6 +151,17 @@ pub trait StorageBackend: Send + Sync {
     fn get_many(&self, _keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
         Err(crate::error::Error::runtime(
             "atomic multi-key reads are unsupported",
+        ))
+    }
+
+    /// Open a point-in-time read-only snapshot over this backend.
+    ///
+    /// Every read and scan performed through the returned snapshot observes the
+    /// same consistent database state pinned at open time without holding write
+    /// locks. Backends that do not support snapshots return an error.
+    fn open_read_snapshot(&self) -> Result<Box<dyn ReadSnapshot + '_>> {
+        Err(crate::error::Error::runtime(
+            "read snapshots are unsupported",
         ))
     }
 
