@@ -258,6 +258,15 @@ pub enum CellType {
     Output,
 }
 
+impl From<storage::CellType> for CellType {
+    fn from(ct: storage::CellType) -> Self {
+        match ct {
+            storage::CellType::Input => Self::Input,
+            storage::CellType::Output => Self::Output,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Pagination<T> {
     pub objects: Vec<T>,
