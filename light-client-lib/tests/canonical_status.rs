@@ -6,6 +6,7 @@ use std::sync::Arc;
 use ckb_chain_spec::consensus::{Consensus, ConsensusBuilder};
 pub use ckb_light_client_lib::protocols;
 use ckb_light_client_lib::{
+    error::Error,
     protocols::{LastState, LightClientProtocol, Peers, PendingTxs, ProveRequest, ProveState},
     service::{FetchStatus, LightClientChainService, LightClientService, Order, SearchKey},
     storage::{
@@ -3158,14 +3159,18 @@ async fn recovery_missing_rows_case(keep_old_format: bool) {
         primary_header
     );
     // Re-registering a high start height is not authenticated reindex coverage.
-    f.storage.update_filter_scripts(
-        vec![ScriptStatus {
-            script: watched_script(),
-            script_type: ScriptType::Lock,
-            block_number: 2,
-        }],
-        SetScriptsCommand::Partial,
-    );
+    let err = f
+        .storage
+        .try_update_filter_scripts(
+            vec![ScriptStatus {
+                script: watched_script(),
+                script_type: ScriptType::Lock,
+                block_number: 2,
+            }],
+            SetScriptsCommand::Partial,
+        )
+        .expect_err("advancing existing script cursor during repair must fail");
+    assert!(matches!(err, Error::Config(_)));
     assert_eq!(f.storage.get_filter_scripts()[0].block_number, 0);
     assert!(queries(&f).get_cells_capacity(key()).is_err());
     // Repeated startup must not replay genesis into an already initialized repair.

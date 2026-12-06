@@ -961,12 +961,20 @@ impl LightClientChainService {
         Ok(cycles.into())
     }
 
-    /// Set filter scripts
+    /// Set filter scripts.
+    ///
+    /// Returns [`Error::Config`] if `all` or `partial` attempts to advance an already
+    /// registered `(script, script_type)` past its effective cursor (its stored cursor, or the
+    /// lower of its stored cursor and saved replay floor while an interrupted block write is
+    /// pending) or passes conflicting duplicate `block_number` values for the same script.
+    /// When validation rejects the request, none of the submitted script edits are applied and
+    /// in-memory `matched_blocks` is not cleared (any previously pending crash recovery still
+    /// completes before validation).
     pub fn set_scripts(
         &self,
         scripts: Vec<crate::service::ScriptStatus>,
         command: Option<crate::service::SetScriptsCommand>,
-    ) {
+    ) -> Result<()> {
         // Platform-specific matched_blocks access
         // On native, use block_in_place to allow blocking operations within an async runtime context.
         // This is necessary because set_scripts may be called from RPC handlers running
@@ -981,8 +989,9 @@ impl LightClientChainService {
         let scripts = scripts.into_iter().map(Into::into).collect();
         self.swc
             .storage()
-            .update_filter_scripts(scripts, command.map(Into::into).unwrap_or_default());
+            .try_update_filter_scripts(scripts, command.map(Into::into).unwrap_or_default())?;
         matched_blocks.clear();
+        Ok(())
     }
 
     /// Get filter scripts

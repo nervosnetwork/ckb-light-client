@@ -27,11 +27,15 @@ use ckb_types::H256;
 
 /// JSON-RPC methods for managing watched scripts and querying indexed cells and transactions.
 ///
-/// # Query Error Codes
+/// # Error Codes
 ///
-/// `get_cells`, `get_transactions`, and `get_cells_capacity` validate caller parameters before
-/// reading canonical index state and return distinct JSON-RPC error codes:
-/// - `-32602` (`InvalidParams`): malformed request parameters (fix the request before retrying).
+/// `set_scripts`, `get_cells`, `get_transactions`, and `get_cells_capacity` validate caller
+/// parameters and return distinct JSON-RPC error codes:
+/// - `-32602` (`InvalidParams`): malformed request parameters (for example, attempting to advance
+///   an already registered script's `block_number` past its effective cursor — its stored cursor,
+///   or the lower of its stored cursor and saved replay floor during an interrupted block write —
+///   with `all` or `partial` in `set_scripts`, or passing conflicting duplicate heights; delete
+///   and re-register the script to reset its start block).
 /// - `-32001` (`canonical_state:retry`): transient index write or chain/index update in progress;
 ///   retry the identical request shortly after the write commits.
 /// - `-32002` (`canonical_state:repair_pending`): watched coverage for the queried scope is being
@@ -158,10 +162,10 @@ pub(crate) const RPC_ERROR_CANONICAL_STATE_RETRY: i64 = -32001;
 pub(crate) const RPC_ERROR_CANONICAL_STATE_REPAIR_PENDING: i64 = -32002;
 pub(crate) const RPC_ERROR_CANONICAL_STATE_REBUILD_REQUIRED: i64 = -32003;
 
-struct QueryError(LightClientError);
+struct ServiceError(LightClientError);
 
-impl From<QueryError> for Error {
-    fn from(error: QueryError) -> Self {
+impl From<ServiceError> for Error {
+    fn from(error: ServiceError) -> Self {
         let message = error.0.to_string();
         match error.0 {
             LightClientError::Config(_) => Error::invalid_params(message),
@@ -196,8 +200,9 @@ impl BlockFilterRpc for BlockFilterRpcImpl {
         scripts: Vec<ScriptStatus>,
         command: Option<SetScriptsCommand>,
     ) -> Result<()> {
-        self.chain_service.set_scripts(scripts, command);
-        Ok(())
+        self.chain_service
+            .set_scripts(scripts, command)
+            .map_err(|error| ServiceError(error).into())
     }
 
     fn get_scripts(&self) -> Result<Vec<ScriptStatus>> {
@@ -213,7 +218,7 @@ impl BlockFilterRpc for BlockFilterRpcImpl {
     ) -> Result<Pagination<Cell>> {
         self.cell_service
             .get_cells(search_key, order, limit, after_cursor)
-            .map_err(|error| QueryError(error).into())
+            .map_err(|error| ServiceError(error).into())
     }
 
     fn get_transactions(
@@ -225,13 +230,13 @@ impl BlockFilterRpc for BlockFilterRpcImpl {
     ) -> Result<Pagination<Tx>> {
         self.cell_service
             .get_transactions(search_key, order, limit, after_cursor)
-            .map_err(|error| QueryError(error).into())
+            .map_err(|error| ServiceError(error).into())
     }
 
     fn get_cells_capacity(&self, search_key: SearchKey) -> Result<CellsCapacity> {
         self.cell_service
             .get_cells_capacity(search_key)
-            .map_err(|error| QueryError(error).into())
+            .map_err(|error| ServiceError(error).into())
     }
 }
 
@@ -355,38 +360,38 @@ mod tests {
     use ckb_light_client_lib::error::Error as LightClientError;
 
     use super::{
-        QueryError, RPC_ERROR_CANONICAL_STATE_REBUILD_REQUIRED,
+        ServiceError, RPC_ERROR_CANONICAL_STATE_REBUILD_REQUIRED,
         RPC_ERROR_CANONICAL_STATE_REPAIR_PENDING, RPC_ERROR_CANONICAL_STATE_RETRY,
     };
 
     #[test]
-    fn query_error_conversion_classifies_config_canonical_state_and_internal_errors() {
+    fn service_error_conversion_classifies_config_canonical_state_and_internal_errors() {
         assert_eq!(
-            Error::from(QueryError(LightClientError::config("bad limit"))).code,
+            Error::from(ServiceError(LightClientError::config("bad limit"))).code,
             ErrorCode::InvalidParams
         );
         assert_eq!(
-            Error::from(QueryError(LightClientError::canonical_state_retry(
+            Error::from(ServiceError(LightClientError::canonical_state_retry(
                 "write active"
             )))
             .code,
             ErrorCode::ServerError(RPC_ERROR_CANONICAL_STATE_RETRY)
         );
         assert_eq!(
-            Error::from(QueryError(
+            Error::from(ServiceError(
                 LightClientError::canonical_state_repair_pending("reindexing")
             ))
             .code,
             ErrorCode::ServerError(RPC_ERROR_CANONICAL_STATE_REPAIR_PENDING)
         );
         assert_eq!(
-            Error::from(QueryError(
+            Error::from(ServiceError(
                 LightClientError::canonical_state_rebuild_required("unverified")
             ))
             .code,
             ErrorCode::ServerError(RPC_ERROR_CANONICAL_STATE_REBUILD_REQUIRED)
         );
-        let internal = Error::from(QueryError(LightClientError::runtime("storage io error")));
+        let internal = Error::from(ServiceError(LightClientError::runtime("storage io error")));
         assert_eq!(internal.code, ErrorCode::InternalError);
         assert!(internal.message.contains("storage io error"));
     }

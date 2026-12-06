@@ -206,7 +206,17 @@ class LightClient {
         return (await this.invokeLightClientCommand("get_peers") as LightClientRemoteNode[]).map(x => remoteNodeTo(x));
     }
     /**
-     * Set some scripts to filter
+     * Set some scripts to filter.
+     *
+     * Validation rules for `All` and `Partial`:
+     * - Duplicate entries for the same `(script, scriptType)` within a single call cannot specify
+     *   conflicting `blockNumber` values (applies to both newly registered and already registered
+     *   scripts).
+     * - For an already registered `(script, scriptType)`, `blockNumber` cannot advance past the
+     *   script's effective cursor (its stored cursor, or the lower of its stored cursor and saved
+     *   replay floor while an interrupted block write is pending); delete and re-register the
+     *   script to reset its start block.
+     *
      * @param scripts Array of script status
      * @param command An optional enum parameter to control the behavior of set_scripts
      */

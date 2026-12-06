@@ -116,16 +116,37 @@ try {
     const wanted = normalize(expected);
     results.assertions.push({ name, passed:JSON.stringify(actual) === JSON.stringify(wanted), expected:wanted, actual });
   }
-  await checkScripts('replace catalog with one script', [status(first, 12)],
+  async function check_scripts_rejected(name, entries, command, expected, expected_error) {
+    let actual_error = null;
+    try {
+      await client.setScripts(entries, command);
+    } catch (error) {
+      actual_error = String(error);
+    }
+    const actual = normalize(await client.getScripts());
+    const wanted = normalize(expected);
+    const matched_error = actual_error !== null && actual_error.includes(expected_error);
+    results.assertions.push({
+      name,
+      passed:matched_error && JSON.stringify(actual) === JSON.stringify(wanted),
+      expected:{ error_contains:expected_error, scripts:wanted },
+      actual:{ error:actual_error, scripts:actual },
+    });
+  }
+  await checkScripts('replace catalog with one script', [status(first, 0)],
     LightClientSetScriptsCommand.All, [status(first, 0)]);
-  await checkScripts('replace catalog with both scripts', [status(first,13), status(second,0)],
-    LightClientSetScriptsCommand.All, [status(first,0), status(second,0)]);
-  await checkScripts('repeated puts preserve authenticated cursors', [status(first,21), status(first,22)],
-    LightClientSetScriptsCommand.Partial, [status(first,0), status(second,0)]);
-  await checkScripts('interleaved script updates', [status(first,31), status(second,41), status(first,32), status(second,42)],
-    LightClientSetScriptsCommand.Partial, [status(first,0), status(second,0)]);
-  await checkScripts('delete selected script', [status(first,32)],
-    LightClientSetScriptsCommand.Delete, [status(second,0)]);
+  await check_scripts_rejected('reject advancing existing script with all', [status(first, 12)],
+    LightClientSetScriptsCommand.All, [status(first, 0)], 'cannot advance existing');
+  await checkScripts('replace catalog with both scripts', [status(first, 0), status(second, 0)],
+    LightClientSetScriptsCommand.All, [status(first, 0), status(second, 0)]);
+  await check_scripts_rejected('reject advancing existing script with partial', [status(first, 21)],
+    LightClientSetScriptsCommand.Partial, [status(first, 0), status(second, 0)], 'cannot advance existing');
+  await check_scripts_rejected('reject conflicting duplicate script heights', [status(first, 0), status(first, 22)],
+    LightClientSetScriptsCommand.Partial, [status(first, 0), status(second, 0)], 'conflicting duplicate');
+  await check_scripts_rejected('reject interleaved forward script updates', [status(first, 31), status(second, 41)],
+    LightClientSetScriptsCommand.Partial, [status(first, 0), status(second, 0)], 'cannot advance existing');
+  await checkScripts('delete selected script', [status(first, 32)],
+    LightClientSetScriptsCommand.Delete, [status(second, 0)]);
   await client.stop();
   client = null;
   results.stage = 'script controls restart';

@@ -354,6 +354,16 @@ pub fn get_peers() -> Result<JsValue, JsValue> {
     Ok(get_network_service().get_peers().serialize(&SERIALIZER)?)
 }
 
+/// Set filter scripts for the running Wasm light client.
+///
+/// Fails with a `JsValue` across the Wasm boundary:
+/// - Throws a deserialization error if an input script cannot be decoded via `serde_wasm_bindgen`.
+/// - Throws a JS string diagnostic if the client is not started, if `All`/`Partial` passes
+///   conflicting duplicate `block_number` values for the same `(script, script_type)` in one call
+///   (for new or existing scripts), if `All`/`Partial` attempts to advance an already registered
+///   `(script, script_type)` past its effective cursor (its stored cursor, or the lower of its
+///   stored cursor and saved replay floor while an interrupted block write is pending), or if a
+///   fallible storage operation fails. Delete and re-register a script to reset its start block.
 #[wasm_bindgen]
 pub fn set_scripts(
     scripts: Vec<JsValue>,
@@ -369,7 +379,7 @@ pub fn set_scripts(
         .collect::<Result<Vec<_>, _>>()?;
     debug!("Update scripts, {:?}, {:?}", scripts, command);
 
-    get_chain_service().set_scripts(scripts, command);
+    get_chain_service().set_scripts(scripts, command)?;
     Ok(())
 }
 

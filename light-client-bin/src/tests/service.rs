@@ -870,12 +870,12 @@ fn rpc() {
             storage::ScriptStatus {
                 script: lock_script1.clone(),
                 script_type: storage::ScriptType::Lock,
-                block_number: total_blocks,
+                block_number: total_blocks - 1,
             },
             storage::ScriptStatus {
                 script: type_script1.clone(),
                 script_type: storage::ScriptType::Type,
-                block_number: total_blocks,
+                block_number: total_blocks - 1,
             },
         ],
         Default::default(),
@@ -1474,7 +1474,7 @@ fn test_set_scripts_command() {
                 .build()
                 .into(),
             script_type: ScriptType::Lock,
-            block_number: 6u64.into(),
+            block_number: 3u64.into(),
         }],
         Some(SetScriptsCommand::All),
     )
@@ -1972,4 +1972,173 @@ fn test_rpc_query_error_codes_distinguish_live_write_repair_and_invalid_params()
     assert!(rebuild_error
         .message
         .contains("canonical_state:rebuild_required:"));
+}
+
+#[test]
+fn test_set_scripts_rejects_advancing_existing_script_block_number() {
+    use ckb_types::prelude::{Builder, Entity, Pack};
+
+    let (storage, _tmp_dir) = new_storage("set_scripts_rejects_advancing_existing_script");
+    storage.init_genesis_block(
+        ckb_chain_spec::consensus::ConsensusBuilder::default()
+            .build()
+            .genesis_block()
+            .data(),
+    );
+    let peers = create_peers();
+    let rpc = create_block_filter_rpc(storage.clone(), Arc::clone(&peers));
+
+    let script_a: ckb_jsonrpc_types::Script = Script::new_builder()
+        .args(Bytes::from("script-a").pack())
+        .build()
+        .into();
+    let script_b: ckb_jsonrpc_types::Script = Script::new_builder()
+        .args(Bytes::from("script-b").pack())
+        .build()
+        .into();
+
+    // Register script_a at block 0 and seed a matched_blocks entry to confirm rejected
+    // calls do not clear pending matched blocks or mutate registered scripts.
+    rpc.set_scripts(
+        vec![ScriptStatus {
+            script: script_a.clone(),
+            script_type: ScriptType::Lock,
+            block_number: 0u64.into(),
+        }],
+        Some(SetScriptsCommand::All),
+    )
+    .unwrap();
+    storage.add_matched_blocks(1, 1, vec![(H256::default().pack(), false)]);
+
+    // Issue #315 reproduction: partial moving 0x0 -> 0xffff must return InvalidParams (-32602).
+    let partial_err = rpc
+        .set_scripts(
+            vec![
+                ScriptStatus {
+                    script: script_b.clone(),
+                    script_type: ScriptType::Lock,
+                    block_number: 100u64.into(),
+                },
+                ScriptStatus {
+                    script: script_a.clone(),
+                    script_type: ScriptType::Lock,
+                    block_number: 0xffffu64.into(),
+                },
+            ],
+            Some(SetScriptsCommand::Partial),
+        )
+        .expect_err("partial must reject advancing an existing script block_number");
+    assert_eq!(partial_err.code, ErrorCode::InvalidParams);
+    assert!(partial_err.message.contains("from 0 to 65535"));
+
+    // All moving 0x0 -> 0xffff must also fail atomically without modifying scripts or matched_blocks.
+    let all_err = rpc
+        .set_scripts(
+            vec![ScriptStatus {
+                script: script_a.clone(),
+                script_type: ScriptType::Lock,
+                block_number: 0xffffu64.into(),
+            }],
+            Some(SetScriptsCommand::All),
+        )
+        .expect_err("all must reject advancing an existing script block_number");
+    assert_eq!(all_err.code, ErrorCode::InvalidParams);
+    assert!(all_err.message.contains("from 0 to 65535"));
+
+    let scripts = rpc.get_scripts().unwrap();
+    assert_eq!(scripts.len(), 1);
+    assert_eq!(scripts[0].script, script_a);
+    assert!(matches!(scripts[0].script_type, ScriptType::Lock));
+    assert_eq!(scripts[0].block_number.value(), 0);
+    assert!(storage.get_earliest_matched_blocks().is_some());
+
+    // Registering the same script under a different script_type at a higher block_number succeeds.
+    rpc.set_scripts(
+        vec![ScriptStatus {
+            script: script_a.clone(),
+            script_type: ScriptType::Type,
+            block_number: 1000u64.into(),
+        }],
+        Some(SetScriptsCommand::Partial),
+    )
+    .unwrap();
+    assert_eq!(rpc.get_scripts().unwrap().len(), 2);
+
+    // Rewinding an existing script (1000 -> 500) and keeping the same height (500 -> 500) succeed.
+    rpc.set_scripts(
+        vec![ScriptStatus {
+            script: script_a.clone(),
+            script_type: ScriptType::Type,
+            block_number: 500u64.into(),
+        }],
+        Some(SetScriptsCommand::Partial),
+    )
+    .unwrap();
+    rpc.set_scripts(
+        vec![ScriptStatus {
+            script: script_a.clone(),
+            script_type: ScriptType::Type,
+            block_number: 500u64.into(),
+        }],
+        Some(SetScriptsCommand::Partial),
+    )
+    .unwrap();
+
+    // Delete ignores block_number (even when higher than current cursor) and allows resetting
+    // the script to 0xffff via subsequent re-registration.
+    rpc.set_scripts(
+        vec![ScriptStatus {
+            script: script_a.clone(),
+            script_type: ScriptType::Lock,
+            block_number: 0xffffu64.into(),
+        }],
+        Some(SetScriptsCommand::Delete),
+    )
+    .unwrap();
+    rpc.set_scripts(
+        vec![ScriptStatus {
+            script: script_a.clone(),
+            script_type: ScriptType::Lock,
+            block_number: 0xffffu64.into(),
+        }],
+        Some(SetScriptsCommand::Partial),
+    )
+    .unwrap();
+
+    let lock_status = rpc
+        .get_scripts()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.script == script_a && matches!(s.script_type, ScriptType::Lock))
+        .expect("re-registered lock script must exist");
+    assert_eq!(lock_status.block_number.value(), 0xffff);
+
+    // Conflicting duplicate entries for the same (script, script_type) in one call must fail
+    // regardless of order so FILTER_SCRIPT_STARTS_KEY and FILTER_SCRIPTS_KEY never diverge.
+    for (first, second) in [(500u64, 1000u64), (1000u64, 500u64)] {
+        let dup_err = rpc
+            .set_scripts(
+                vec![
+                    ScriptStatus {
+                        script: script_b.clone(),
+                        script_type: ScriptType::Lock,
+                        block_number: first.into(),
+                    },
+                    ScriptStatus {
+                        script: script_b.clone(),
+                        script_type: ScriptType::Lock,
+                        block_number: second.into(),
+                    },
+                ],
+                Some(SetScriptsCommand::Partial),
+            )
+            .expect_err("conflicting duplicate script entries must be rejected");
+        assert_eq!(dup_err.code, ErrorCode::InvalidParams);
+        assert!(dup_err.message.contains("conflicting duplicate"));
+    }
+    assert!(rpc
+        .get_scripts()
+        .unwrap()
+        .into_iter()
+        .all(|s| s.script != script_b));
 }

@@ -65,6 +65,14 @@ impl From<idb::Error> for Error {
     }
 }
 
+/// Converts an [`enum@Error`] into a JavaScript string containing its [`fmt::Display`] text.
+#[cfg(target_arch = "wasm32")]
+impl From<Error> for wasm_bindgen::JsValue {
+    fn from(error: Error) -> Self {
+        wasm_bindgen::JsValue::from_str(&error.to_string())
+    }
+}
+
 pub type Result<T> = result::Result<T, Error>;
 
 impl Error {

@@ -9,10 +9,11 @@ use ckb_types::{
 };
 
 use super::{positional_fixture_at, replay_target_page};
+use crate::error::Error;
 use crate::service::{LightClientService, Order, SearchKey};
 use crate::storage::{
-    canonical, HeaderWithExtension, LightClientStorage, ScriptStatus, ScriptType,
-    SetScriptsCommand, Storage,
+    canonical, HeaderWithExtension, Key, LightClientStorage, ScriptStatus, ScriptType,
+    SetScriptsCommand, Storage, StorageBackend,
 };
 
 fn accept_block_three(
@@ -267,14 +268,19 @@ fn higher_registration_height_does_not_certify_the_unscanned_gap() {
     assert_eq!(capacity_before.block_number.value(), 2);
 
     accept_block_three(&storage, &blocks[1], &blocks[2]);
-    storage.update_filter_scripts(
-        vec![ScriptStatus {
-            script: script.clone(),
-            script_type: crate::storage::ScriptType::Lock,
-            block_number: 3,
-        }],
-        SetScriptsCommand::All,
-    );
+    for command in [SetScriptsCommand::Partial, SetScriptsCommand::All] {
+        let err = storage
+            .try_update_filter_scripts(
+                vec![ScriptStatus {
+                    script: script.clone(),
+                    script_type: ScriptType::Lock,
+                    block_number: 3,
+                }],
+                command,
+            )
+            .expect_err("advancing existing script cursor must return an error");
+        assert!(matches!(err, Error::Config(_)));
+    }
 
     let cursor_after = storage.get_filter_scripts()[0].block_number;
     let interim_cells = service
@@ -369,4 +375,43 @@ fn unbound_or_invalid_recent_windows_cannot_prove_a_common_ancestor() {
         inconsistent_parent.is_none(),
         "consecutive heights cannot establish a window whose final hash differs from the accepted tip parent"
     );
+}
+
+#[test]
+fn interrupted_block_write_rejects_height_above_replay_floor() {
+    let (_directory, storage, script, blocks) = spending_at_block_three_fixture();
+    replay_target_page(&storage, 1, 2, &blocks[..2]);
+    assert_eq!(storage.get_filter_scripts()[0].block_number, 2);
+
+    // Simulate an interrupted block write (INDEX_WRITING_V1 = [1]) while the script's
+    // saved replay floor is still 0. Requesting block_number 1 (> replay_floor 0, even
+    // though 1 < stale cursor 2) must fail instead of silently clamping to 0.
+    storage
+        .put(Key::Meta("INDEX_WRITING_V1").into_vec(), vec![1])
+        .unwrap();
+    let err = storage
+        .try_update_filter_scripts(
+            vec![ScriptStatus {
+                script: script.clone(),
+                script_type: ScriptType::Lock,
+                block_number: 1,
+            }],
+            SetScriptsCommand::Partial,
+        )
+        .expect_err("height above replay floor during interrupted block write must fail");
+    assert!(matches!(err, Error::Config(_)));
+    assert_eq!(storage.get_filter_scripts()[0].block_number, 2);
+
+    // Requesting 0 (<= replay_floor 0) is accepted and triggers in-place repair cleanly.
+    storage
+        .try_update_filter_scripts(
+            vec![ScriptStatus {
+                script,
+                script_type: ScriptType::Lock,
+                block_number: 0,
+            }],
+            SetScriptsCommand::Partial,
+        )
+        .unwrap();
+    assert_eq!(storage.get_filter_scripts()[0].block_number, 0);
 }
