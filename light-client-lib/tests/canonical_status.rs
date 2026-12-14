@@ -10,9 +10,9 @@ use ckb_light_client_lib::{
     service::{FetchStatus, LightClientChainService, LightClientService, Order, SearchKey},
     storage::{
         engine::{self, IndexState, ScriptKey},
-        BatchWriter, FilterMapFn, HeaderWithExtension, IteratorDirection, IteratorStart, KVPair,
-        Key, LightClientStorage, ReadSnapshot, ScanVisitor, ScriptStatus, ScriptType,
-        SetScriptsCommand, Storage, StorageBackend, StorageWithChainData, TakeWhileFn,
+        BatchWriter, HeaderWithExtension, IteratorDirection, IteratorStart, Key,
+        LightClientStorage, ReadSnapshot, ScanVisitor, ScriptStatus, ScriptType, SetScriptsCommand,
+        Storage, StorageBackend, StorageWithChainData,
     },
 };
 use ckb_merkle_mountain_range::{leaf_index_to_pos, util::MemMMR};
@@ -2194,12 +2194,6 @@ impl StorageBackend for WatchedReadProbe {
     fn get(&self, key: Vec<u8>) -> ckb_light_client_lib::error::Result<Option<Vec<u8>>> {
         self.storage.get(key)
     }
-    fn get_many(
-        &self,
-        keys: &[Vec<u8>],
-    ) -> ckb_light_client_lib::error::Result<Vec<Option<Vec<u8>>>> {
-        self.storage.get_many(keys)
-    }
     fn open_read_snapshot<'a>(
         &'a self,
     ) -> ckb_light_client_lib::error::Result<Box<dyn ReadSnapshot + 'a>> {
@@ -2216,28 +2210,6 @@ impl StorageBackend for WatchedReadProbe {
     }
     fn batch(&self) -> Self::Batch {
         self.storage.batch()
-    }
-    fn try_collect_iterator(
-        &self,
-        start: ckb_light_client_lib::storage::IteratorStart,
-        direction: ckb_light_client_lib::storage::IteratorDirection,
-        take: ckb_light_client_lib::storage::TakeWhileFn,
-        filter: ckb_light_client_lib::storage::FilterMapFn,
-        limit: usize,
-    ) -> ckb_light_client_lib::error::Result<Vec<ckb_light_client_lib::storage::KVPair>> {
-        self.storage
-            .try_collect_iterator(start, direction, take, filter, limit)
-    }
-    fn collect_iterator(
-        &self,
-        start: ckb_light_client_lib::storage::IteratorStart,
-        direction: ckb_light_client_lib::storage::IteratorDirection,
-        take: ckb_light_client_lib::storage::TakeWhileFn,
-        filter: ckb_light_client_lib::storage::FilterMapFn,
-        limit: usize,
-    ) -> Vec<ckb_light_client_lib::storage::KVPair> {
-        self.storage
-            .collect_iterator(start, direction, take, filter, limit)
     }
 }
 impl LightClientStorage for WatchedReadProbe {}
@@ -2531,12 +2503,6 @@ impl StorageBackend for InvestigationFaultStorage {
     fn get(&self, key: Vec<u8>) -> ckb_light_client_lib::error::Result<Option<Vec<u8>>> {
         self.storage.get(key)
     }
-    fn get_many(
-        &self,
-        keys: &[Vec<u8>],
-    ) -> ckb_light_client_lib::error::Result<Vec<Option<Vec<u8>>>> {
-        self.storage.get_many(keys)
-    }
     fn open_read_snapshot<'a>(
         &'a self,
     ) -> ckb_light_client_lib::error::Result<Box<dyn ReadSnapshot + 'a>> {
@@ -2559,28 +2525,6 @@ impl StorageBackend for InvestigationFaultStorage {
             fail_prefix: self.fail_prefix.clone(),
             fail: false,
         }
-    }
-    fn try_collect_iterator(
-        &self,
-        start: IteratorStart,
-        direction: IteratorDirection,
-        take: TakeWhileFn,
-        filter: FilterMapFn,
-        limit: usize,
-    ) -> ckb_light_client_lib::error::Result<Vec<KVPair>> {
-        self.storage
-            .try_collect_iterator(start, direction, take, filter, limit)
-    }
-    fn collect_iterator(
-        &self,
-        start: IteratorStart,
-        direction: IteratorDirection,
-        take: TakeWhileFn,
-        filter: FilterMapFn,
-        limit: usize,
-    ) -> Vec<KVPair> {
-        self.storage
-            .collect_iterator(start, direction, take, filter, limit)
     }
 }
 impl LightClientStorage for InvestigationFaultStorage {}
@@ -3009,19 +2953,7 @@ fn clear_legacy_derived_index(storage: &Storage) {
         Key::Meta("ORDINAL_BODY:").into_vec(),
         Key::Meta("MATCHED_BLOCKS").into_vec(),
     ] {
-        let select = prefix.clone();
-        let rows = storage
-            .try_collect_iterator(
-                IteratorStart::From(prefix),
-                IteratorDirection::Forward,
-                Box::new(move |key| key.starts_with(&select)),
-                Box::new(|key, _| Some(key.to_vec())),
-                usize::MAX,
-            )
-            .unwrap();
-        for row in rows {
-            storage.delete(&row.value).unwrap();
-        }
+        storage.delete_prefix(&prefix).unwrap();
     }
     storage
         .delete(&engine::types::chain_index_meta_key())

@@ -200,7 +200,11 @@ fn backend_multikey_snapshot_preserves_batch_generation_order_and_missing_entrie
     });
     barrier.wait();
     for _ in 0..200 {
-        let rows = storage.get_many(&keys).unwrap();
+        let rows = storage
+            .open_read_snapshot()
+            .unwrap()
+            .get_many(&keys)
+            .unwrap();
         assert_eq!(rows.len(), 4);
         assert_eq!(rows[0], rows[1]);
         assert_eq!(rows[0], rows[3]);
@@ -210,7 +214,11 @@ fn backend_multikey_snapshot_preserves_batch_generation_order_and_missing_entrie
     drop(storage);
     let reopened = Storage::new(directory.path());
     assert_eq!(
-        reopened.get_many(&keys).unwrap(),
+        reopened
+            .open_read_snapshot()
+            .unwrap()
+            .get_many(&keys)
+            .unwrap(),
         vec![Some(vec![200]), Some(vec![200]), None, Some(vec![200])]
     );
 }

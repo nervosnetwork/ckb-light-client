@@ -18,9 +18,9 @@ use super::{
 use crate::{
     error::{CanonicalStateErrorKind, Error, Result},
     storage::{
-        extract_raw_data, BatchWriter, FilterMapFn, HeaderWithExtension, IteratorDirection,
-        IteratorStart, KVPair, Key, KeyPrefix, ReadSnapshot, ScanControl, ScriptStatus, ScriptType,
-        SetScriptsCommand, Storage, StorageBackend, TakeWhileFn,
+        extract_raw_data, BatchWriter, HeaderWithExtension, IteratorDirection, IteratorStart, Key,
+        KeyPrefix, ReadSnapshot, ScanControl, ScriptStatus, ScriptType, SetScriptsCommand, Storage,
+        StorageBackend,
     },
 };
 
@@ -78,10 +78,6 @@ impl StorageBackend for FaultBackend {
         self.inner.get(key)
     }
 
-    fn get_many(&self, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
-        self.inner.get_many(keys)
-    }
-
     fn open_read_snapshot(&self) -> Result<Box<dyn ReadSnapshot + '_>> {
         self.inner.open_read_snapshot()
     }
@@ -106,30 +102,6 @@ impl StorageBackend for FaultBackend {
             inner: self.inner.batch(),
             fail_next_commit: Arc::clone(&self.fail_next_commit),
         }
-    }
-
-    fn try_collect_iterator(
-        &self,
-        start: IteratorStart,
-        direction: IteratorDirection,
-        take_while_fn: TakeWhileFn,
-        filter_map_fn: FilterMapFn,
-        limit: usize,
-    ) -> Result<Vec<KVPair>> {
-        self.inner
-            .try_collect_iterator(start, direction, take_while_fn, filter_map_fn, limit)
-    }
-
-    fn collect_iterator(
-        &self,
-        start: IteratorStart,
-        direction: IteratorDirection,
-        take_while_fn: TakeWhileFn,
-        filter_map_fn: FilterMapFn,
-        limit: usize,
-    ) -> Vec<KVPair> {
-        self.inner
-            .collect_iterator(start, direction, take_while_fn, filter_map_fn, limit)
     }
 }
 

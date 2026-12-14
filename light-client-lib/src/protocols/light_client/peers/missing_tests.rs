@@ -30,27 +30,6 @@ impl crate::storage::StorageBackend for FailedScan {
     fn batch(&self) -> Self::Batch {
         self.0.batch()
     }
-    fn collect_iterator(
-        &self,
-        start: crate::storage::IteratorStart,
-        direction: crate::storage::IteratorDirection,
-        take: crate::storage::TakeWhileFn,
-        filter: crate::storage::FilterMapFn,
-        limit: usize,
-    ) -> Vec<crate::storage::KVPair> {
-        self.0
-            .collect_iterator(start, direction, take, filter, limit)
-    }
-    fn try_collect_iterator(
-        &self,
-        _: crate::storage::IteratorStart,
-        _: crate::storage::IteratorDirection,
-        _: crate::storage::TakeWhileFn,
-        _: crate::storage::FilterMapFn,
-        _: usize,
-    ) -> crate::error::Result<Vec<crate::storage::KVPair>> {
-        Err(crate::error::Error::runtime("injected scan failure"))
-    }
     fn open_read_snapshot(
         &self,
     ) -> crate::error::Result<Box<dyn crate::storage::ReadSnapshot + '_>> {

@@ -21,9 +21,7 @@ pub mod engine;
 mod storage_trait;
 
 // Re-export storage backend trait (low-level KV operations)
-pub use backend::{
-    BatchWriter, FilterMapFn, ReadSnapshot, ScanControl, ScanVisitor, StorageBackend, TakeWhileFn,
-};
+pub use backend::{BatchWriter, ReadSnapshot, ScanControl, ScanVisitor, StorageBackend};
 
 // Re-export storage trait (high-level business logic)
 pub use storage_trait::LightClientStorage;

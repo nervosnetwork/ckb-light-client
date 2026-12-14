@@ -2,8 +2,8 @@ use ckb_types::packed::Script;
 
 use crate::error::Result;
 use crate::storage::{
-    self, BatchWriter, FilterMapFn, IteratorDirection, IteratorStart, KVPair, LightClientStorage,
-    Storage, StorageBackend, TakeWhileFn,
+    self, BatchWriter, IteratorDirection, IteratorStart, LightClientStorage, ReadSnapshot,
+    ScanControl, Storage, StorageBackend,
 };
 use crate::tests::utils::new_storage;
 
@@ -65,13 +65,18 @@ fn delete_prefix_removes_matching_range_and_preserves_neighbors() {
         storage.get(high_key.clone()).unwrap(),
         Some(b"high".to_vec())
     );
-    let remaining = storage
-        .try_collect_iterator(
-            IteratorStart::From(vec![0x20]),
+    let mut remaining = Vec::new();
+    storage
+        .open_read_snapshot()
+        .unwrap()
+        .scan(
+            &IteratorStart::From(vec![0x20]),
             IteratorDirection::Forward,
-            Box::new(|key| key.starts_with(&[0x20])),
-            Box::new(|_, value| Some(value.to_vec())),
-            10,
+            Some(&[0x20]),
+            &mut |key, value| {
+                remaining.push((key.to_vec(), value.to_vec()));
+                Ok(ScanControl::Continue)
+            },
         )
         .unwrap();
     assert!(remaining.is_empty());
@@ -110,28 +115,8 @@ fn delete_prefix_paged_advances_cursor_across_pages() {
             self.0.batch()
         }
 
-        fn try_collect_iterator(
-            &self,
-            start: IteratorStart,
-            direction: IteratorDirection,
-            take_while_fn: TakeWhileFn,
-            filter_map_fn: FilterMapFn,
-            limit: usize,
-        ) -> Result<Vec<KVPair>> {
-            self.0
-                .try_collect_iterator(start, direction, take_while_fn, filter_map_fn, limit)
-        }
-
-        fn collect_iterator(
-            &self,
-            start: IteratorStart,
-            direction: IteratorDirection,
-            take_while_fn: TakeWhileFn,
-            filter_map_fn: FilterMapFn,
-            limit: usize,
-        ) -> Vec<KVPair> {
-            self.0
-                .collect_iterator(start, direction, take_while_fn, filter_map_fn, limit)
+        fn open_read_snapshot(&self) -> Result<Box<dyn ReadSnapshot + '_>> {
+            self.0.open_read_snapshot()
         }
     }
 
@@ -149,13 +134,18 @@ fn delete_prefix_paged_advances_cursor_across_pages() {
     let wrapped = DefaultDeletePrefix(storage.clone());
     wrapped.delete_prefix(&[0x20]).unwrap();
 
-    let remaining = storage
-        .try_collect_iterator(
-            IteratorStart::From(vec![0x20]),
+    let mut remaining = Vec::new();
+    storage
+        .open_read_snapshot()
+        .unwrap()
+        .scan(
+            &IteratorStart::From(vec![0x20]),
             IteratorDirection::Forward,
-            Box::new(|key| key.starts_with(&[0x20])),
-            Box::new(|_, value| Some(value.to_vec())),
-            10,
+            Some(&[0x20]),
+            &mut |key, value| {
+                remaining.push((key.to_vec(), value.to_vec()));
+                Ok(ScanControl::Continue)
+            },
         )
         .unwrap();
     assert!(remaining.is_empty());
