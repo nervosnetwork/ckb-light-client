@@ -1,7 +1,8 @@
-use super::super::backend::{BatchWriter, FilterMapFn, StorageBackend, TakeWhileFn};
-use super::super::storage_trait::LightClientStorage;
-use super::iterator::{IteratorDirection, IteratorStart, KVPair};
-use crate::error::Result;
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+};
+
 use ckb_types::{
     core::{
         cell::{CellMeta, CellProvider, CellStatus},
@@ -13,22 +14,18 @@ use ckb_types::{
 use rocksdb::{
     ops::Delete,
     prelude::{Get, Iterate, Open, Put, WriteOps},
-    Direction, IteratorMode, Options, Snapshot, WriteBatch, DB,
+    Options, Snapshot, WriteBatch, DB,
 };
-use std::{path::Path, sync::Arc};
 
-impl From<IteratorDirection> for Direction {
-    fn from(dir: IteratorDirection) -> Self {
-        match dir {
-            IteratorDirection::Forward => Direction::Forward,
-            IteratorDirection::Reverse => Direction::Reverse,
-        }
-    }
-}
+use super::super::backend::{BatchWriter, ReadSnapshot, ScanControl, ScanVisitor, StorageBackend};
+use super::super::storage_trait::LightClientStorage;
+use super::iterator::{IteratorDirection, IteratorStart};
+use crate::error::Result;
 
 #[derive(Clone)]
 pub struct Storage {
     pub(crate) db: Arc<DB>,
+    write_lock: Arc<Mutex<()>>,
 }
 
 impl Storage {
@@ -39,7 +36,10 @@ impl Storage {
         opts.set_write_buffer_size(128 * 1024 * 1024);
         opts.set_max_write_buffer_number(2);
         let db = Arc::new(DB::open(&opts, path).expect("Failed to open rocksdb"));
-        Self { db }
+        Self {
+            db,
+            write_lock: Arc::new(Mutex::new(())),
+        }
     }
 
     fn batch(&self) -> Batch {
@@ -82,70 +82,70 @@ impl BatchWriter for Batch {
     }
 }
 
-// Implementation of StorageBackend trait for RocksDB
-impl StorageBackend for Storage {
-    type Batch = Batch;
+struct RocksDbReadSnapshot<'a> {
+    snapshot: Snapshot<'a>,
+}
 
-    fn get_many(&self, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
-        let snapshot = self.snapshot();
-        keys.iter()
-            .map(|key| {
-                snapshot
-                    .get(key)
-                    .map(|value| value.map(|bytes| bytes.to_vec()))
-                    .map_err(Into::into)
-            })
-            .collect()
+impl ReadSnapshot for RocksDbReadSnapshot<'_> {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.snapshot
+            .get(key)
+            .map(|value| value.map(|bytes| bytes.to_vec()))
+            .map_err(Into::into)
     }
 
-    fn try_collect_iterator(
+    fn scan(
         &self,
-        start: IteratorStart,
+        start: &IteratorStart,
         direction: IteratorDirection,
-        take_while_fn: TakeWhileFn,
-        filter_map_fn: FilterMapFn,
-        limit: usize,
-    ) -> Result<Vec<KVPair>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let snapshot = self.snapshot();
-        // Construct through Snapshot so the iterator borrows the snapshot,
-        // rather than only the database referenced by its read options.
-        let mut iterator = snapshot.raw_iterator();
+        prefix: Option<&[u8]>,
+        visitor: &mut ScanVisitor<'_>,
+    ) -> Result<()> {
+        let mut iterator = self.snapshot.raw_iterator();
         match direction {
             IteratorDirection::Forward => iterator.seek(start.key()),
             IteratorDirection::Reverse => iterator.seek_for_prev(start.key()),
         }
-        let mut result = Vec::new();
-        while result.len() < limit {
+        loop {
             if !iterator.valid() {
                 // Invalid means either exhaustion or a read failure, including
-                // a failure on the previous advance after collecting rows.
+                // a failure on the previous advance after visiting rows.
                 iterator.status()?;
                 break;
             }
             let key = iterator.key().expect("valid iterator has a key");
             let value = iterator.value().expect("valid iterator has a value");
             if !(start.should_skip_first() && key == start.key()) {
-                if !take_while_fn(key) {
+                if let Some(prefix) = prefix {
+                    if !key.starts_with(prefix) {
+                        break;
+                    }
+                }
+                if matches!(visitor(key, value)?, ScanControl::Break) {
                     break;
                 }
-                if let Some(value) = filter_map_fn(key, value) {
-                    result.push(KVPair {
-                        key: key.to_vec(),
-                        value,
-                    });
-                }
             }
-            if result.len() < limit {
-                match direction {
-                    IteratorDirection::Forward => iterator.next(),
-                    IteratorDirection::Reverse => iterator.prev(),
-                }
+            match direction {
+                IteratorDirection::Forward => iterator.next(),
+                IteratorDirection::Reverse => iterator.prev(),
             }
         }
-        Ok(result)
+        Ok(())
+    }
+}
+
+// Implementation of StorageBackend trait for RocksDB
+impl StorageBackend for Storage {
+    type Batch = Batch;
+
+    fn open_read_snapshot(&self) -> Result<Box<dyn ReadSnapshot + '_>> {
+        Ok(Box::new(RocksDbReadSnapshot {
+            snapshot: self.snapshot(),
+        }))
+    }
+
+    fn engine_write_lock(&self) -> Option<&Mutex<()>> {
+        Some(&self.write_lock)
     }
 
     fn get(&self, key: Vec<u8>) -> Result<Option<Vec<u8>>> {
@@ -177,32 +177,6 @@ impl StorageBackend for Storage {
     fn batch(&self) -> Self::Batch {
         Storage::batch(self)
     }
-
-    fn collect_iterator(
-        &self,
-        start: IteratorStart,
-        direction: IteratorDirection,
-        take_while_fn: TakeWhileFn,
-        filter_map_fn: FilterMapFn,
-        limit: usize,
-    ) -> Vec<KVPair> {
-        let rocksdb_direction: Direction = direction.into();
-        let mode = IteratorMode::From(start.key(), rocksdb_direction);
-        let snapshot = self.snapshot();
-
-        snapshot
-            .iterator(mode)
-            .filter(|(key, _)| !(start.should_skip_first() && key.as_ref() == start.key()))
-            .take_while(|(key, _)| take_while_fn(key))
-            .filter_map(|(key, value)| {
-                filter_map_fn(&key, &value).map(|transformed_value| KVPair {
-                    key: key.to_vec(),
-                    value: transformed_value,
-                })
-            })
-            .take(limit)
-            .collect()
-    }
 }
 
 // Implementation of LightClientStorage trait for RocksDB
@@ -212,7 +186,8 @@ impl LightClientStorage for Storage {}
 impl CellProvider for Storage {
     // assume all cells are live and load data eagerly
     fn cell(&self, out_point: &OutPoint, _eager_load: bool) -> CellStatus {
-        if let Ok(Some(stored)) = crate::storage::canonical::transaction(self, &out_point.tx_hash())
+        if let Ok(Some(stored)) = crate::storage::engine::StorageEngine::attached(self)
+            .canonical_transaction(&out_point.tx_hash())
         {
             let block_number = stored.number;
             let tx_index = stored.index;
@@ -220,7 +195,7 @@ impl CellProvider for Storage {
             let header = stored.header.into_view();
             let block_hash = header.hash();
             let output_index = out_point.index().unpack();
-            let tx_index = crate::storage::canonical::resolver_index(&tx, tx_index);
+            let tx_index = crate::storage::engine::resolver_index(&tx, tx_index);
             let tx = tx.into_view();
             if let Some(cell_output) = tx.outputs().get(output_index) {
                 let output_data = tx
