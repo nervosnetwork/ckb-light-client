@@ -8,7 +8,7 @@ use log::{debug, error};
 
 use crate::{
     protocols::light_client::components::{verify_extra_hash, verify_legacy_extra_hash},
-    storage::HeaderWithExtension,
+    storage::{HeaderWithExtension, LightClientStorage},
 };
 
 use super::{
@@ -161,10 +161,12 @@ impl<'a> SendTransactionsProofProcess<'a> {
         }
         // The original request slot is retained until this response is drained.
         // A valid old-fork response must neither complete a fetch nor mark it missing.
-        match crate::storage::canonical::anchor_current(
-            self.protocol.storage(),
-            &last_header.header().data(),
-        ) {
+        match self
+            .protocol
+            .storage()
+            .engine()
+            .anchor_current(&last_header.header().data())
+        {
             Ok(true) => {}
             Ok(false) => {
                 self.protocol
@@ -271,8 +273,7 @@ impl<'a> SendTransactionsProofProcess<'a> {
                     u32::MAX
                 };
                 for tx in filtered_block.transactions() {
-                    if let Err(error) = crate::storage::canonical::store_proved_transaction(
-                        self.protocol.storage(),
+                    if let Err(error) = self.protocol.storage().engine().store_proved_transaction(
                         &tx,
                         index,
                         &HeaderWithExtension {

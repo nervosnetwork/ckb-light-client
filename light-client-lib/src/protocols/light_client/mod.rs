@@ -383,7 +383,9 @@ impl LightClientProtocol {
         mut new_prove_state: ProveState,
     ) -> Result<bool, Status> {
         let mut matched_blocks = self.peers.matched_blocks().write().await;
-        crate::storage::canonical::recover(&self.storage)
+        self.storage
+            .engine()
+            .recover()
             .map_err(|error| StatusCode::InternalError.with_context(error.to_string()))?;
         let (old_work, previous) = self.storage.get_last_state();
         let work = new_prove_state.get_last_header().total_difficulty();
@@ -467,10 +469,12 @@ impl LightClientProtocol {
                 .filter(|(_, state)| state.get_last_header().header().hash() == previous_hash)
                 .flat_map(|(_, state)| state.proved_headers)
                 .collect::<Vec<_>>();
-            let accepted_recent =
-                crate::storage::canonical::accepted_recent_window(&self.storage, &previous)
-                    .map_err(|error| StatusCode::InternalError.with_context(error.to_string()))?
-                    .unwrap_or_default();
+            let accepted_recent = self
+                .storage
+                .engine()
+                .accepted_recent_window(&previous)
+                .map_err(|error| StatusCode::InternalError.with_context(error.to_string()))?
+                .unwrap_or_default();
             let authenticated_common_ancestors = new_prove_state
                 .proved_headers
                 .iter()
@@ -579,28 +583,20 @@ impl LightClientProtocol {
                 evidence,
                 ChainEvidence::ProvenFork(_) | ChainEvidence::ConservativeRecovery
             ) {
-                crate::storage::canonical::accept_with_rollback(
-                    &self.storage,
-                    &work,
-                    &tip,
-                    &recent,
-                    fork,
-                )
-                .map_err(|error| StatusCode::InternalError.with_context(error.to_string()))?;
+                self.storage
+                    .engine()
+                    .accept_reorg(&work, &tip, &recent, fork)
+                    .map_err(|error| StatusCode::InternalError.with_context(error.to_string()))?;
                 self.peers()
                     .retire_proof_requests_anchored_at(&previous_view.hash());
                 self.peers()
                     .invalidate_latest_block_filter_hashes(peer_index);
                 matched_blocks.clear();
             } else {
-                crate::storage::canonical::update_state(
-                    &self.storage,
-                    &work,
-                    &tip,
-                    &recent,
-                    Some(previous_view.number()),
-                )
-                .map_err(|error| StatusCode::InternalError.with_context(error.to_string()))?;
+                self.storage
+                    .engine()
+                    .accept_proven_extension(&work, &tip, &recent)
+                    .map_err(|error| StatusCode::InternalError.with_context(error.to_string()))?;
             }
             self.peers.clear_continuity(peer_index);
             new_prove_state.needs_genesis_bridge = false;
@@ -1041,7 +1037,7 @@ impl LightClientProtocol {
     }
 
     fn request_ordinal_bodies(&self, nc: &BoxedCKBProtocolContext) {
-        let hashes = match crate::storage::canonical::ordinal_bodies(&self.storage) {
+        let hashes = match self.storage.engine().ordinal_bodies() {
             Ok(hashes) => hashes,
             Err(error) => {
                 warn!("ordinal recovery paused: {error}");
