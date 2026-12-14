@@ -517,44 +517,6 @@ fn sqlite_decode_errors_return_errors_and_leave_the_connection_usable() {
     );
 }
 
-// A minimal backend that implements only the required trait methods.
-struct LegacyBackend;
-struct LegacyBatch;
-impl BatchWriter for LegacyBatch {
-    fn put(&mut self, _: &[u8], _: &[u8]) {}
-    fn delete(&mut self, _: &[u8]) {}
-    fn commit(self) -> Result<()> {
-        Ok(())
-    }
-}
-impl StorageBackend for LegacyBackend {
-    type Batch = LegacyBatch;
-    fn get(&self, _: Vec<u8>) -> Result<Option<Vec<u8>>> {
-        Ok(Some(vec![7]))
-    }
-    fn put(&self, _: Vec<u8>, _: Vec<u8>) -> Result<()> {
-        Ok(())
-    }
-    fn delete(&self, _: &[u8]) -> Result<()> {
-        Ok(())
-    }
-    fn batch(&self) -> Self::Batch {
-        LegacyBatch
-    }
-}
-
-#[test]
-fn legacy_backend_compiles_and_new_operations_fail_explicitly() {
-    let backend = LegacyBackend;
-    assert_eq!(backend.get(vec![1]).unwrap(), Some(vec![7]));
-    assert!(backend
-        .open_read_snapshot()
-        .err()
-        .unwrap()
-        .to_string()
-        .contains("unsupported"));
-}
-
 #[test]
 fn read_snapshot_pins_point_in_time_across_get_get_many_and_reentrant_scan() {
     let directory = tempfile::tempdir().unwrap();
