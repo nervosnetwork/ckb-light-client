@@ -165,12 +165,8 @@ pub trait StorageBackend: Send + Sync {
     /// Every read and scan performed through the returned snapshot observes the
     /// same consistent database state pinned at open time. Callers should keep
     /// snapshots short-lived and synchronous (see [`ReadSnapshot`] lease
-    /// semantics). Backends that do not support snapshots return an error.
-    fn open_read_snapshot(&self) -> Result<Box<dyn ReadSnapshot + '_>> {
-        Err(crate::error::Error::runtime(
-            "read snapshots are unsupported",
-        ))
-    }
+    /// semantics).
+    fn open_read_snapshot(&self) -> Result<Box<dyn ReadSnapshot + '_>>;
 
     /// Optional shared write mutex used by [`super::engine::StorageEngine`] to
     /// serialize mutating transitions across clones of the same backend handle.
