@@ -108,17 +108,29 @@ impl<S: StorageBackend> StorageEngine<S> {
     ) -> Result<QuerySnapshot<'_>> {
         let snap = self.backend.open_read_snapshot()?;
         let meta = require_meta_in_snapshot(snap.as_ref())?;
-        let (_, tip_header) = read_last_state_in_snapshot(snap.as_ref())?;
+        let (_, tip_header) = read_last_state_in_snapshot(snap.as_ref()).map_err(|err| {
+            Error::canonical_state_rebuild_required(format!(
+                "accepted state missing or corrupted: {err}"
+            ))
+        })?;
         if tip_header.calc_header_hash().as_slice() != meta.accepted_tip_hash.as_slice() {
-            return Err(Error::runtime(
+            return Err(Error::canonical_state_rebuild_required(
                 "accepted state and chain index meta disagree",
             ));
         }
 
-        if matches!(meta.state, IndexState::Repairing { .. }) {
-            return Err(Error::canonical_state_repair_pending(
-                REPAIR_IN_PROGRESS_MESSAGE,
-            ));
+        match meta.state {
+            IndexState::Repairing { .. } => {
+                return Err(Error::canonical_state_repair_pending(
+                    REPAIR_IN_PROGRESS_MESSAGE,
+                ));
+            }
+            IndexState::RolledBack if !allow_capacity_prefix => {
+                return Err(Error::canonical_state_repair_pending(
+                    "watched coverage was rolled back",
+                ));
+            }
+            IndexState::Ready | IndexState::RolledBack => {}
         }
 
         let pending_ranges = read_pending_ranges_in_snapshot(snap.as_ref())?;
@@ -161,6 +173,9 @@ impl<S: StorageBackend> StorageEngine<S> {
         let Some(meta) = super::read_meta_opt(snap.as_ref())? else {
             return Ok(None);
         };
+        if !last_state_matches_meta(snap.as_ref(), &meta) {
+            return Ok(None);
+        }
         canonical_transaction_in_snapshot(snap.as_ref(), &meta, tx_hash)
     }
 
@@ -170,7 +185,19 @@ impl<S: StorageBackend> StorageEngine<S> {
         let Some(meta) = super::read_meta_opt(snap.as_ref())? else {
             return Ok(None);
         };
+        if !last_state_matches_meta(snap.as_ref(), &meta) {
+            return Ok(None);
+        }
         tx_provenance_in_snapshot(snap.as_ref(), &meta, tx_hash)
+    }
+}
+
+fn last_state_matches_meta(snap: &dyn ReadSnapshot, meta: &ChainIndexMeta) -> bool {
+    match read_last_state_in_snapshot(snap) {
+        Ok((_, tip_header)) => {
+            tip_header.calc_header_hash().as_slice() == meta.accepted_tip_hash.as_slice()
+        }
+        Err(_) => false,
     }
 }
 

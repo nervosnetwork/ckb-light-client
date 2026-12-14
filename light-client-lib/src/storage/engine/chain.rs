@@ -11,8 +11,8 @@ use ckb_types::{
 
 use super::{
     queries::canonical_transaction_in_snapshot, read_all_watched_scripts_in_snapshot,
-    read_last_state_in_snapshot, read_meta_opt, read_min_filtered_in_snapshot,
-    read_pending_ranges_in_snapshot, read_recent_window_in_snapshot, require_meta_in_snapshot,
+    read_bound_recent_window_in_snapshot, read_last_state_in_snapshot, read_meta_opt,
+    read_min_filtered_in_snapshot, read_pending_ranges_in_snapshot, require_meta_in_snapshot,
     types, write_canonical_member, write_last_state, write_meta, write_tx_provenance,
     write_watched_script, ChainIndexMeta, IndexState, StorageEngine, WatchedScriptState,
 };
@@ -53,7 +53,9 @@ impl<S: StorageBackend> StorageEngine<S> {
         {
             return Ok(None);
         }
-        let parsed = read_recent_window_in_snapshot(snap.as_ref())?;
+        let Some(parsed) = read_bound_recent_window_in_snapshot(snap.as_ref(), &meta)? else {
+            return Ok(None);
+        };
         for pair in parsed.windows(2) {
             if pair[0].0.checked_add(1) != Some(pair[1].0) {
                 return Ok(None);
@@ -80,27 +82,71 @@ impl<S: StorageBackend> StorageEngine<S> {
         tip: &packed::Header,
         recent: &[HeaderView],
     ) -> Result<()> {
+        self.accept_linear_tip_inner(total_difficulty, tip, recent, false)
+    }
+
+    /// Accept a continuity-proved linear extension of the previous accepted tip,
+    /// even when the new tip jumps further ahead than the `recent` window length.
+    pub fn accept_proven_extension(
+        &self,
+        total_difficulty: &U256,
+        tip: &packed::Header,
+        recent: &[HeaderView],
+    ) -> Result<()> {
+        self.accept_linear_tip_inner(total_difficulty, tip, recent, true)
+    }
+
+    fn accept_linear_tip_inner(
+        &self,
+        total_difficulty: &U256,
+        tip: &packed::Header,
+        recent: &[HeaderView],
+        proven_extension: bool,
+    ) -> Result<()> {
         let _guard = self.lock_writer()?;
         self.finish_pending_clear_locked()?;
 
-        let (mut meta, previous_tip, pending_ranges) = {
+        let (meta_opt, previous_tip_opt, pending_ranges) = {
             let snap = self.backend.open_read_snapshot()?;
-            let meta = require_meta_in_snapshot(snap.as_ref())?;
-            let (_, prev_tip) = read_last_state_in_snapshot(snap.as_ref())?;
+            let meta_opt = read_meta_opt(snap.as_ref())?;
+            let prev_tip_opt = if meta_opt.is_some() {
+                Some(read_last_state_in_snapshot(snap.as_ref())?.1)
+            } else {
+                None
+            };
             let pending_ranges = read_pending_ranges_in_snapshot(snap.as_ref())?;
-            (meta, prev_tip, pending_ranges)
+            (meta_opt, prev_tip_opt, pending_ranges)
         };
-
-        let prev_number: u64 = previous_tip.raw().number().unpack();
-        if prev_number > 0 && !headers_extend(&previous_tip, tip, recent) {
-            drop(_guard);
-            return self.accept_reorg(total_difficulty, tip, recent, 0);
-        }
 
         let tip_hash = tip.calc_header_hash();
         let tip_number: u64 = tip.raw().number().unpack();
+
+        let mut meta = match (meta_opt, previous_tip_opt) {
+            (Some(meta), Some(previous_tip)) => {
+                let prev_number: u64 = previous_tip.raw().number().unpack();
+                if !proven_extension
+                    && prev_number > 0
+                    && !headers_extend(&previous_tip, tip, recent)
+                {
+                    drop(_guard);
+                    return self.accept_reorg(total_difficulty, tip, recent, 0);
+                }
+                meta
+            }
+            _ => ChainIndexMeta {
+                format_version: super::CHAIN_INDEX_FORMAT_VERSION,
+                accepted_tip_hash: tip_hash.unpack(),
+                accepted_tip_number: tip_number,
+                accepted_total_difficulty: total_difficulty.to_le_bytes(),
+                recent_window_hash: None,
+                index_revision: 0,
+                scripts_revision: 0,
+                state: IndexState::Ready,
+            },
+        };
+
         let mut batch = self.backend.batch();
-        write_last_state(&mut batch, total_difficulty, tip, recent);
+        let window_hash = write_last_state(&mut batch, total_difficulty, tip, recent);
 
         // Advance anchors on all current pending ranges so they remain valid on the linear extension.
         for mut range in pending_ranges {
@@ -116,6 +162,7 @@ impl<S: StorageBackend> StorageEngine<S> {
         meta.accepted_tip_hash = tip_hash.unpack();
         meta.accepted_tip_number = tip_number;
         meta.accepted_total_difficulty = total_difficulty.to_le_bytes();
+        meta.recent_window_hash = Some(window_hash);
         meta.bump_index_revision()?;
         write_meta(&mut batch, &meta)?;
         batch.commit()
@@ -179,7 +226,7 @@ impl<S: StorageBackend> StorageEngine<S> {
                 // Save existing script cursors (clamped to new tip) as repair targets.
                 let mut targets = match &meta.state {
                     IndexState::Repairing { targets, .. } => targets.clone(),
-                    IndexState::Ready => BTreeMap::new(),
+                    IndexState::Ready | IndexState::RolledBack => BTreeMap::new(),
                 };
                 for (scope, state) in &scripts {
                     let target = state.effective_cursor().min(tip_number);
@@ -208,10 +255,11 @@ impl<S: StorageBackend> StorageEngine<S> {
                     &types::meta_key(MIN_FILTERED_BLOCK_NUMBER),
                     &0u64.to_le_bytes(),
                 );
-                write_last_state(&mut batch, total_difficulty, tip, recent);
+                let window_hash = write_last_state(&mut batch, total_difficulty, tip, recent);
                 meta.accepted_tip_hash = tip_hash.unpack();
                 meta.accepted_tip_number = tip_number;
                 meta.accepted_total_difficulty = total_difficulty.to_le_bytes();
+                meta.recent_window_hash = Some(window_hash);
                 meta.state = IndexState::Repairing {
                     targets,
                     needs_clear: true,
@@ -270,7 +318,9 @@ impl<S: StorageBackend> StorageEngine<S> {
                             *target = (*target).min(tip_number);
                         }
                     }
-                    IndexState::Ready if partially_indexed_overlap => {
+                    IndexState::Ready | IndexState::RolledBack
+                        if partially_indexed_overlap && !scripts.is_empty() =>
+                    {
                         let mut targets = BTreeMap::new();
                         for (scope, state) in &scripts {
                             let target = state.effective_cursor().min(tip_number);
@@ -281,18 +331,74 @@ impl<S: StorageBackend> StorageEngine<S> {
                             needs_clear: false,
                         };
                     }
-                    IndexState::Ready => {}
+                    IndexState::Ready | IndexState::RolledBack => {
+                        meta.state = IndexState::Ready;
+                    }
                 }
 
-                write_last_state(&mut batch, total_difficulty, tip, recent);
+                let window_hash = write_last_state(&mut batch, total_difficulty, tip, recent);
                 meta.accepted_tip_hash = tip_hash.unpack();
                 meta.accepted_tip_number = tip_number;
                 meta.accepted_total_difficulty = total_difficulty.to_le_bytes();
+                meta.recent_window_hash = Some(window_hash);
                 meta.bump_index_revision()?;
                 write_meta(&mut batch, &meta)?;
                 batch.commit()
             }
         }
+    }
+
+    /// Roll back derived cell/tx rows, canonical membership, and script cursors
+    /// starting at inclusive `to_number` without changing the accepted tip header.
+    pub fn rollback_to_block(&self, to_number: u64) -> Result<()> {
+        let _guard = self.lock_writer()?;
+        self.finish_pending_clear_locked()?;
+        let fork_height = to_number.saturating_sub(1);
+
+        let (mut meta, old_min_filtered, stale_members, rollback_ops) = {
+            let snap = self.backend.open_read_snapshot()?;
+            let meta = require_meta_in_snapshot(snap.as_ref())?;
+            let scripts = read_all_watched_scripts_in_snapshot(snap.as_ref())?;
+            let old_min_filtered = read_min_filtered_in_snapshot(snap.as_ref())?;
+            let stale_members = collect_canonical_member_keys_from(snap.as_ref(), to_number)?;
+            let rollback_ops = build_shallow_rollback_plan(snap.as_ref(), &scripts, fork_height)?;
+            (meta, old_min_filtered, stale_members, rollback_ops)
+        };
+
+        let RollbackPlan::Shallow {
+            deletes,
+            restores,
+            updated_scripts,
+        } = rollback_ops
+        else {
+            unreachable!("build_shallow_rollback_plan always returns Shallow");
+        };
+
+        let mut batch = self.backend.batch();
+        for member_key in &stale_members {
+            batch.delete(member_key);
+        }
+        for key in &deletes {
+            batch.delete(key);
+        }
+        for (key, value) in &restores {
+            batch.put(key, value);
+        }
+        for (scope, state) in &updated_scripts {
+            write_watched_script(&mut batch, scope, state)?;
+        }
+        if old_min_filtered >= to_number {
+            batch.put(
+                &types::meta_key(MIN_FILTERED_BLOCK_NUMBER),
+                &fork_height.to_le_bytes(),
+            );
+        }
+        if matches!(meta.state, IndexState::Ready) {
+            meta.state = IndexState::RolledBack;
+        }
+        meta.bump_index_revision()?;
+        write_meta(&mut batch, &meta)?;
+        batch.commit()
     }
 
     /// Persist a proved header bound to `anchor` in a single atomic batch.
@@ -435,6 +541,15 @@ impl<S: StorageBackend> StorageEngine<S> {
         Ok(snap.get(&types::ordinal_body_key(block_hash))?.is_some())
     }
 
+    /// Read a historical (possibly unverified) transaction stored under `Key::TxHash`.
+    pub fn historical_transaction(
+        &self,
+        tx_hash: &packed::Byte32,
+    ) -> Result<Option<(u64, u32, packed::Transaction)>> {
+        let snap = self.backend.open_read_snapshot()?;
+        read_historical_tx_in_snapshot(snap.as_ref(), tx_hash)
+    }
+
     /// Recover exact transaction ordinals from a validated full block body.
     ///
     /// Binds positions only — never filters historical outputs here (avoiding spend resurrection).
@@ -501,7 +616,9 @@ pub(crate) fn anchor_current_in_snapshot(
     if snap.get(&types::canonical_member_key(number))?.as_deref() == Some(hash.as_slice()) {
         return Ok(true);
     }
-    let window = read_recent_window_in_snapshot(snap)?;
+    let Some(window) = read_bound_recent_window_in_snapshot(snap, meta)? else {
+        return Ok(false);
+    };
     Ok(window
         .iter()
         .any(|(win_num, win_hash)| *win_num == number && *win_hash == hash))

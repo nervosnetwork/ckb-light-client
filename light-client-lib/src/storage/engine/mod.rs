@@ -17,7 +17,7 @@ mod chain;
 mod indexing;
 mod queries;
 mod scripts;
-pub(crate) mod types;
+pub mod types;
 mod upgrade;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -59,7 +59,7 @@ pub use types::{
 /// over native point-in-time [`ReadSnapshot`]s.
 pub struct StorageEngine<S: StorageBackend> {
     backend: S,
-    write_lock: Mutex<()>,
+    fallback_write_lock: Mutex<()>,
 }
 
 impl<S: StorageBackend> StorageEngine<S> {
@@ -69,16 +69,30 @@ impl<S: StorageBackend> StorageEngine<S> {
     ///   ready for [`Self::init_genesis`].
     /// - Existing unified DB with `CHAIN_INDEX_META`: validates format version and
     ///   resumes any interrupted `IndexState::Repairing { needs_clear: true }` cleanup.
-    /// - Legacy pre-`CHAIN_INDEX_META` DB (`v0.5.4`/`v0.5.5` or pre-engine):
+    /// - Legacy pre-`CHAIN_INDEX_META` DB (`v0.5.4`):
     ///   preserves consensus state and watched scripts, clears legacy derived/meta
     ///   rows via native range deletes, and initializes `IndexState::Repairing`.
     pub fn open(backend: S) -> Result<Self> {
-        let engine = Self {
-            backend,
-            write_lock: Mutex::new(()),
-        };
+        let engine = Self::attached(backend);
         engine.startup_recover()?;
         Ok(engine)
+    }
+
+    /// Attach a [`StorageEngine`] handle directly to an already-opened backend
+    /// without running startup recovery on every call.
+    ///
+    /// Shares the backend's [`StorageBackend::engine_write_lock`] when provided so
+    /// clones of the same storage handle serialize mutations together.
+    pub fn attached(backend: S) -> Self {
+        Self {
+            backend,
+            fallback_write_lock: Mutex::new(()),
+        }
+    }
+
+    /// Run startup verification, legacy upgrade (if needed), and pending-clear recovery.
+    pub fn recover(&self) -> Result<()> {
+        self.startup_recover()
     }
 
     /// Borrow the underlying [`StorageBackend`].
@@ -92,8 +106,11 @@ impl<S: StorageBackend> StorageEngine<S> {
     }
 
     pub(crate) fn lock_writer(&self) -> Result<MutexGuard<'_, ()>> {
-        self.write_lock
-            .lock()
+        let lock = self
+            .backend
+            .engine_write_lock()
+            .unwrap_or(&self.fallback_write_lock);
+        lock.lock()
             .map_err(|_| Error::runtime("storage engine write lock poisoned"))
     }
 
@@ -102,18 +119,27 @@ impl<S: StorageBackend> StorageEngine<S> {
     /// Idempotent when `GENESIS_BLOCK` and `CHAIN_INDEX_META` already exist.
     pub fn init_genesis(&self, block: &packed::Block) -> Result<()> {
         let _guard = self.lock_writer()?;
-        let already_inited = {
+        let existing_genesis_and_meta = {
             let snap = self.backend.open_read_snapshot()?;
-            let has_genesis = snap.get(&types::meta_key(GENESIS_BLOCK_KEY))?.is_some();
+            let stored_genesis = snap.get(&types::meta_key(GENESIS_BLOCK_KEY))?;
             let has_meta = snap.get(&types::chain_index_meta_key())?.is_some();
-            has_genesis && has_meta
+            (stored_genesis, has_meta)
         };
-        if already_inited {
-            return Ok(());
+        let genesis_hash = block.calc_header_hash();
+        if let (Some(stored_genesis), has_meta) = existing_genesis_and_meta {
+            if stored_genesis.get(..32) != Some(genesis_hash.as_slice()) {
+                return Err(Error::config(format!(
+                    "genesis hash mismatch: new={genesis_hash}"
+                )));
+            }
+            if has_meta {
+                return Ok(());
+            }
+            drop(_guard);
+            return self.startup_recover();
         }
 
         let genesis_header = block.header();
-        let genesis_hash = block.calc_header_hash();
         let genesis_number: u64 = genesis_header.raw().number().unpack();
         if genesis_number != 0 {
             return Err(Error::config(format!(
@@ -156,8 +182,8 @@ impl<S: StorageBackend> StorageEngine<S> {
         batch.put(&types::meta_key(GENESIS_BLOCK_KEY), &genesis_hash_and_txs);
 
         let zero_difficulty = U256::zero();
-        write_last_state(&mut batch, &zero_difficulty, &genesis_header, &[]);
-        batch.put(&types::meta_key(MAX_CHECK_POINT_INDEX), &0u32.to_le_bytes());
+        let window_hash = write_last_state(&mut batch, &zero_difficulty, &genesis_header, &[]);
+        batch.put(&types::meta_key(MAX_CHECK_POINT_INDEX), &0u32.to_be_bytes());
         batch.put(
             &Key::CheckPointIndex(0).into_vec(),
             genesis_filter_hash.as_slice(),
@@ -172,6 +198,7 @@ impl<S: StorageBackend> StorageEngine<S> {
             accepted_tip_hash: genesis_hash.unpack(),
             accepted_tip_number: 0,
             accepted_total_difficulty: zero_difficulty.to_le_bytes(),
+            recent_window_hash: Some(window_hash),
             index_revision: 1,
             scripts_revision: 0,
             state: IndexState::Ready,
@@ -255,7 +282,7 @@ impl<S: StorageBackend> StorageEngine<S> {
             Some(bytes) => bytes
                 .as_slice()
                 .try_into()
-                .map(u32::from_le_bytes)
+                .map(u32::from_be_bytes)
                 .map_err(|_| Error::runtime("invalid max checkpoint index")),
             None => Ok(0),
         }
@@ -266,8 +293,29 @@ impl<S: StorageBackend> StorageEngine<S> {
         let _guard = self.lock_writer()?;
         self.backend.put(
             types::meta_key(MAX_CHECK_POINT_INDEX),
-            index.to_le_bytes().to_vec(),
+            index.to_be_bytes().to_vec(),
         )
+    }
+
+    /// Write `LAST_N_HEADERS` out of band without binding it to the accepted tip.
+    pub fn write_unbound_recent_headers(&self, headers: &[HeaderView]) -> Result<()> {
+        let _guard = self.lock_writer()?;
+        let meta_opt = {
+            let snap = self.backend.open_read_snapshot()?;
+            read_meta_opt(snap.as_ref())?
+        };
+        let mut window_bytes = Vec::with_capacity(headers.len() * 40);
+        for header in headers {
+            window_bytes.extend_from_slice(&header.number().to_le_bytes());
+            window_bytes.extend_from_slice(header.hash().as_slice());
+        }
+        let mut batch = self.backend.batch();
+        batch.put(&types::meta_key(LAST_N_HEADERS_KEY), &window_bytes);
+        if let Some(mut meta) = meta_opt {
+            meta.recent_window_hash = None;
+            write_meta(&mut batch, &meta)?;
+        }
+        batch.commit()
     }
 
     /// Resume any pending clear-and-reinit step for `IndexState::Repairing { needs_clear: true }`.
@@ -303,39 +351,64 @@ impl<S: StorageBackend> StorageEngine<S> {
                 .delete_prefix(&types::meta_key(legacy_prefix))?;
         }
 
-        // Re-index genesis for any watched scripts starting at block 0 and clear `needs_clear`.
-        let (mut meta, scripts, genesis_block) = {
+        // After wiping all derived prefixes, every watched script's scanned progress is reset
+        // to its start_block and scripts starting at 0 are re-indexed from genesis.
+        let (mut meta, scripts, genesis_block_opt) = {
             let snap = self.backend.open_read_snapshot()?;
             let meta = require_meta_in_snapshot(snap.as_ref())?;
             let scripts = read_all_watched_scripts_in_snapshot(snap.as_ref())?;
-            let genesis_block = read_genesis_block_in_snapshot(snap.as_ref())?;
-            (meta, scripts, genesis_block)
+            let needs_genesis = scripts.values().any(|state| state.start_block == 0);
+            let genesis_block_opt = if needs_genesis {
+                Some(read_genesis_block_in_snapshot(snap.as_ref())?)
+            } else {
+                None
+            };
+            (meta, scripts, genesis_block_opt)
         };
 
         let mut batch = self.backend.batch();
-        let genesis_scripts: Vec<(ScriptKey, packed::Script, ScriptType)> = scripts
-            .iter()
-            .filter(|(_, state)| state.needs_block(0))
-            .map(|(scope, _)| {
-                let (script, script_type) = scope.decode()?;
-                Ok((scope.clone(), script, script_type))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut updated_map = BTreeMap::new();
+        let mut genesis_scripts: Vec<(ScriptKey, packed::Script, ScriptType)> = Vec::new();
+        let mut min_start: Option<u64> = None;
 
-        if !genesis_scripts.is_empty() {
-            // Re-index genesis block outputs for scripts starting at 0 in the same batch.
-            index_block_rows_for_scripts_without_inputs(
-                &mut batch,
-                &genesis_block,
-                &genesis_scripts,
-            )?;
-            for (scope, _, _) in &genesis_scripts {
-                let updated = WatchedScriptState {
-                    start_block: 0,
-                    scanned_block: Some(0),
-                };
-                write_watched_script(&mut batch, scope, &updated)?;
+        for (scope, state) in &scripts {
+            let reset = WatchedScriptState {
+                start_block: state.start_block,
+                scanned_block: None,
+            };
+            min_start = Some(min_start.map_or(state.start_block, |m| m.min(state.start_block)));
+            if state.start_block == 0 {
+                let (script, script_type) = scope.decode()?;
+                genesis_scripts.push((scope.clone(), script, script_type));
+            } else {
+                write_watched_script(&mut batch, scope, &reset)?;
+                updated_map.insert(scope.clone(), reset);
             }
+        }
+
+        if let Some(genesis_block) = genesis_block_opt.as_ref() {
+            if !genesis_scripts.is_empty() {
+                // Re-index genesis block outputs for scripts starting at 0 in the same batch.
+                index_block_rows_for_scripts_without_inputs(
+                    &mut batch,
+                    genesis_block,
+                    &genesis_scripts,
+                )?;
+                for (scope, _, _) in &genesis_scripts {
+                    let updated = WatchedScriptState {
+                        start_block: 0,
+                        scanned_block: Some(0),
+                    };
+                    write_watched_script(&mut batch, scope, &updated)?;
+                    updated_map.insert(scope.clone(), updated);
+                }
+            }
+        }
+        if let Some(min_start) = min_start {
+            batch.put(
+                &types::meta_key(MIN_FILTERED_BLOCK_NUMBER),
+                &min_start.to_le_bytes(),
+            );
         }
 
         if let IndexState::Repairing {
@@ -350,16 +423,6 @@ impl<S: StorageBackend> StorageEngine<S> {
                 let snap = self.backend.open_read_snapshot()?;
                 has_pending_ranges_in_snapshot(snap.as_ref())?
             };
-            let mut updated_map = scripts;
-            for (scope, _, _) in &genesis_scripts {
-                updated_map.insert(
-                    scope.clone(),
-                    WatchedScriptState {
-                        start_block: 0,
-                        scanned_block: Some(0),
-                    },
-                );
-            }
             if !snap_has_pending && repair_targets_satisfied(targets, &updated_map) {
                 meta.state = IndexState::Ready;
             }
@@ -393,7 +456,7 @@ pub(crate) fn read_meta_opt(snap: &dyn ReadSnapshot) -> Result<Option<ChainIndex
 pub(crate) fn require_meta_in_snapshot(snap: &dyn ReadSnapshot) -> Result<ChainIndexMeta> {
     read_meta_opt(snap)?.ok_or_else(|| {
         Error::canonical_state_rebuild_required(
-            "watched index metadata missing; initialize or repair storage before querying",
+            "watched index metadata missing; initialize or repair storage in-place before querying",
         )
     })
 }
@@ -509,12 +572,19 @@ pub(crate) fn parse_last_state(data: &[u8]) -> Result<(U256, packed::Header)> {
     Ok((total_difficulty, header))
 }
 
-pub(crate) fn read_recent_window_in_snapshot(
+pub(crate) fn read_bound_recent_window_in_snapshot(
     snap: &dyn ReadSnapshot,
-) -> Result<Vec<(u64, packed::Byte32)>> {
-    let Some(window) = snap.get(&types::meta_key(LAST_N_HEADERS_KEY))? else {
-        return Ok(Vec::new());
+    meta: &ChainIndexMeta,
+) -> Result<Option<Vec<(u64, packed::Byte32)>>> {
+    let Some(expected_hash) = meta.recent_window_hash else {
+        return Ok(None);
     };
+    let Some(window) = snap.get(&types::meta_key(LAST_N_HEADERS_KEY))? else {
+        return Ok(None);
+    };
+    if ckb_hash::blake2b_256(&window) != expected_hash {
+        return Ok(None);
+    }
     if !window.len().is_multiple_of(40) {
         return Err(Error::runtime("invalid recent header window length"));
     }
@@ -529,7 +599,7 @@ pub(crate) fn read_recent_window_in_snapshot(
             .map_err(|_| Error::runtime("invalid recent window hash"))?;
         parsed.push((number, hash));
     }
-    Ok(parsed)
+    Ok(Some(parsed))
 }
 
 pub(crate) fn write_last_state<B: BatchWriter>(
@@ -537,7 +607,7 @@ pub(crate) fn write_last_state<B: BatchWriter>(
     total_difficulty: &U256,
     tip_header: &packed::Header,
     recent: &[HeaderView],
-) {
+) -> [u8; 32] {
     let mut state_bytes = total_difficulty.to_le_bytes().to_vec();
     state_bytes.extend_from_slice(tip_header.as_slice());
     batch.put(&types::meta_key(LAST_STATE_KEY), &state_bytes);
@@ -547,7 +617,9 @@ pub(crate) fn write_last_state<B: BatchWriter>(
         window_bytes.extend_from_slice(&header.number().to_le_bytes());
         window_bytes.extend_from_slice(header.hash().as_slice());
     }
+    let window_hash = ckb_hash::blake2b_256(&window_bytes);
     batch.put(&types::meta_key(LAST_N_HEADERS_KEY), &window_bytes);
+    window_hash
 }
 
 pub(crate) fn write_canonical_member<B: BatchWriter>(batch: &mut B, header: &packed::Header) {

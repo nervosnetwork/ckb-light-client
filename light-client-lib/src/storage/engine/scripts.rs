@@ -292,25 +292,17 @@ impl<S: StorageBackend> StorageEngine<S> {
             }
         }
 
-        // Invalidate pending ranges matched against the old scripts_revision and rewind
-        // MIN_FILTERED_NUMBER so no block is skipped when refiltering.
-        let mut new_min_filtered = old_min_filtered;
+        // Invalidate pending ranges matched against the old scripts_revision and set
+        // MIN_FILTERED_NUMBER to the lowest effective script cursor (0 if empty).
         for range in &pending_ranges {
-            new_min_filtered = new_min_filtered.min(range.start_number.saturating_sub(1));
             batch.delete(&types::pending_range_key(range.start_number));
         }
-        if new_scripts.is_empty() {
-            new_min_filtered = 0;
-        } else {
-            if let Some(req_min) = added_or_rewound_min {
-                new_min_filtered = new_min_filtered.min(req_min);
-            }
-            if let Some(min_cursor) = new_scripts.values().map(|s| s.effective_cursor()).min() {
-                if !pending_ranges.is_empty() {
-                    new_min_filtered = new_min_filtered.min(min_cursor);
-                }
-            }
-        }
+        let _ = (old_min_filtered, added_or_rewound_min);
+        let new_min_filtered = new_scripts
+            .values()
+            .map(|s| s.effective_cursor())
+            .min()
+            .unwrap_or(0);
         batch.put(
             &types::meta_key(MIN_FILTERED_BLOCK_NUMBER),
             &new_min_filtered.to_le_bytes(),
@@ -319,7 +311,7 @@ impl<S: StorageBackend> StorageEngine<S> {
         // Update IndexState repair targets.
         let mut merged_targets = match &meta.state {
             IndexState::Repairing { targets, .. } => targets.clone(),
-            IndexState::Ready => BTreeMap::new(),
+            IndexState::Ready | IndexState::RolledBack => BTreeMap::new(),
         };
         for removed in &removed_set {
             merged_targets.remove(removed.as_bytes());

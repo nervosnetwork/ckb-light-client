@@ -19,8 +19,8 @@ use crate::{
     error::{CanonicalStateErrorKind, Error, Result},
     storage::{
         extract_raw_data, BatchWriter, FilterMapFn, HeaderWithExtension, IteratorDirection,
-        IteratorStart, KVPair, Key, KeyPrefix, LightClientStorage, ReadSnapshot, ScanControl,
-        ScriptStatus, ScriptType, SetScriptsCommand, Storage, StorageBackend, TakeWhileFn,
+        IteratorStart, KVPair, Key, KeyPrefix, ReadSnapshot, ScanControl, ScriptStatus, ScriptType,
+        SetScriptsCommand, Storage, StorageBackend, TakeWhileFn,
     },
 };
 
@@ -954,35 +954,56 @@ fn store_proved_transaction_preserves_body_ordinal_and_ordinal_body_recovery() {
 }
 
 #[test]
-fn legacy_v055_database_upgrades_into_repairing_and_rebuilds_cleanly() {
+fn legacy_v054_database_upgrades_into_repairing_and_rebuilds_cleanly() {
     let dir = tempfile::tempdir().unwrap();
     let genesis = ConsensusBuilder::default().build().genesis_block().clone();
-    let script = test_script(b"legacy-v055");
+    let script = test_script(b"legacy-v054");
     let scope = ScriptKey::new(&script, ScriptType::Lock);
     let tx1 = tx_with_output(&script, 500);
     let b1 = build_block(1, genesis.hash(), vec![tx1.clone()]);
 
-    // Seed a legacy DB using legacy LightClientStorage (without CHAIN_INDEX_META).
+    // Seed a raw legacy v0.5.4 DB directly (GENESIS_BLOCK + LAST_STATE + FILTER_SCRIPTS +
+    // derived cell row, WITHOUT CHAIN_INDEX_META).
     {
         let legacy = Storage::new(dir.path());
-        legacy.init_genesis_block(genesis.data());
-        legacy.update_filter_scripts(
-            vec![ScriptStatus {
-                script: script.clone(),
-                script_type: ScriptType::Lock,
-                block_number: 0,
-            }],
-            SetScriptsCommand::All,
+        let mut batch = legacy.batch();
+        let genesis_hash = genesis.hash();
+        let genesis_header = genesis.header().data();
+        batch.put(
+            &Key::BlockHash(&genesis_hash).into_vec(),
+            genesis_header.as_slice(),
         );
-        legacy.update_last_state(&U256::from(1u64), &b1.header().data(), &[genesis.header()]);
-        legacy.update_block_number(1);
+        batch.put(&Key::BlockNumber(0).into_vec(), genesis_hash.as_slice());
+        let mut genesis_record = genesis_hash.as_slice().to_vec();
+        for (tx_idx, tx) in genesis.transactions().iter().enumerate() {
+            let tx_hash = tx.hash();
+            genesis_record.extend_from_slice(tx_hash.as_slice());
+            let mut val = 0u64.to_be_bytes().to_vec();
+            val.extend_from_slice(&(tx_idx as u32).to_be_bytes());
+            val.extend_from_slice(tx.data().as_slice());
+            batch.put(&Key::TxHash(&tx_hash).into_vec(), &val);
+        }
+        batch.put(&Key::Meta("GENESIS_BLOCK").into_vec(), &genesis_record);
+
+        let mut last_state = U256::from(1u64).to_le_bytes().to_vec();
+        last_state.extend_from_slice(b1.header().data().as_slice());
+        batch.put(&Key::Meta("LAST_STATE").into_vec(), &last_state);
+
+        let mut legacy_script_key = Key::Meta("FILTER_SCRIPTS").into_vec();
+        legacy_script_key.extend_from_slice(script.as_slice());
+        legacy_script_key.push(0u8); // Lock
+        batch.put(&legacy_script_key, &1u64.to_be_bytes());
+
+        batch.put(
+            &Key::Meta("MIN_FILTERED_NUMBER").into_vec(),
+            &1u64.to_le_bytes(),
+        );
         // Plant a stale unverified derived cell row that upgrade must clear.
-        legacy
-            .put(
-                Key::CellLockScript(&script, 1, 0, 0).into_vec(),
-                tx1.hash().as_slice().to_vec(),
-            )
-            .unwrap();
+        batch.put(
+            &Key::CellLockScript(&script, 1, 0, 0).into_vec(),
+            tx1.hash().as_slice(),
+        );
+        batch.commit().unwrap();
     }
 
     // Open with unified StorageEngine: must detect legacy DB, clear derived rows, and enter Repairing.
@@ -1057,7 +1078,14 @@ fn header_check_mismatch_atomically_schedules_refilter_repair() {
         .unwrap_err();
     assert!(matches!(err, HeaderCheckError::Mismatch));
     assert!(engine.meta().unwrap().unwrap().is_repairing());
-    assert!(engine.earliest_pending_range().unwrap().is_none());
+    let earliest = engine
+        .earliest_pending_range()
+        .unwrap()
+        .expect("obsolete range retained for refilter");
+    assert!(
+        engine.cached_matches(&earliest).unwrap().is_none(),
+        "range must be marked obsolete until refiltered"
+    );
     assert_eq!(engine.min_filtered_block_number().unwrap(), 0);
 }
 

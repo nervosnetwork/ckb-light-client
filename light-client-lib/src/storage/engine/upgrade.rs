@@ -1,51 +1,31 @@
-//! Startup recovery and upgrade from legacy pre-`CHAIN_INDEX_META` databases
-//! (`v0.5.4`, `v0.5.5`, or pre-engine `develop` schemas).
+//! Startup recovery and upgrade from released `v0.5.4` databases (pre-`CHAIN_INDEX_META`)
+//! to the unified `v0.6.0` storage engine schema.
 
 use std::collections::BTreeMap;
 
 use ckb_types::prelude::Unpack;
 
 use super::{
-    read_genesis_block_in_snapshot, read_last_state_in_snapshot, read_meta_opt, types,
-    write_canonical_member, write_meta, write_tx_provenance, write_watched_script, ChainIndexMeta,
-    IndexState, ScriptKey, StorageEngine, WatchedScriptState, CHAIN_INDEX_FORMAT_VERSION,
+    indexing::pending_range_is_current, read_genesis_block_in_snapshot,
+    read_last_state_in_snapshot, read_meta_opt, read_min_filtered_in_snapshot,
+    read_pending_ranges_in_snapshot, types, write_canonical_member, write_meta,
+    write_tx_provenance, write_watched_script, ChainIndexMeta, IndexState, ScriptKey,
+    StorageEngine, WatchedScriptState, CHAIN_INDEX_FORMAT_VERSION,
 };
 use crate::{
     error::{Error, Result},
     storage::{
         BatchWriter, IteratorDirection, IteratorStart, ReadSnapshot, ScanControl, StorageBackend,
-        FILTER_SCRIPTS_KEY, FILTER_SCRIPT_STARTS_KEY, LAST_STATE_KEY, MATCHED_FILTER_BLOCKS_KEY,
-        MIN_FILTERED_BLOCK_NUMBER,
+        FILTER_SCRIPTS_KEY, LAST_STATE_KEY, MATCHED_FILTER_BLOCKS_KEY, MIN_FILTERED_BLOCK_NUMBER,
     },
 };
 
-/// Legacy single-key `_V1`/`_V2` metadata keys removed cleanly during upgrade.
-const LEGACY_SINGLE_META_KEYS: &[&str] = &[
-    "CHAIN_CONTEXT_V1",
-    "CHAIN_TRANSITION_V1",
-    "INDEX_UNCERTAIN_V1",
-    "INDEX_ASSOCIATIONS_V1",
-    "INDEX_RECOVERY_V2",
-    "INDEX_WRITING_V1",
-    "INDEX_REVISION_V1",
-    "FILTER_SCRIPT_REVISION_V1",
-    "INDEX_REGISTRATION_V2",
-    "INDEX_REPAIR_V2",
-    "CHAIN_ACCEPT_V2",
-];
-
-/// Legacy prefixed `_V1`/`_V2` metadata namespaces removed cleanly during upgrade.
-pub(crate) const LEGACY_PREFIX_META_KEYS: &[&str] = &[
-    "TX_BLOCK_V1:",
-    "CHAIN_BLOCK_V1:",
-    "ORDINAL_BODY_V2:",
-    MATCHED_FILTER_BLOCKS_KEY,
-    FILTER_SCRIPTS_KEY,
-    FILTER_SCRIPT_STARTS_KEY,
-];
+/// Legacy `v0.5.4` prefixed metadata namespaces removed cleanly during upgrade.
+pub(crate) const LEGACY_PREFIX_META_KEYS: &[&str] =
+    &[MATCHED_FILTER_BLOCKS_KEY, FILTER_SCRIPTS_KEY];
 
 impl<S: StorageBackend> StorageEngine<S> {
-    /// Run startup verification, legacy upgrade (if needed), and pending-clear recovery.
+    /// Run startup verification, `v0.5.4` upgrade (if needed), and pending-clear recovery.
     pub(crate) fn startup_recover(&self) -> Result<()> {
         let _guard = self.lock_writer()?;
 
@@ -61,23 +41,49 @@ impl<S: StorageBackend> StorageEngine<S> {
         };
 
         match state {
-            StartupAction::Fresh => Ok(()),
-            StartupAction::Existing => self.finish_pending_clear_locked(),
+            StartupAction::Fresh => return Ok(()),
+            StartupAction::Existing => {
+                self.finish_pending_clear_locked()?;
+            }
             StartupAction::UpgradeLegacy => {
                 self.upgrade_legacy_locked()?;
-                self.finish_pending_clear_locked()
+                self.finish_pending_clear_locked()?;
             }
         }
+
+        // If an obsolete pending range exists (e.g. unbound range awaiting positional
+        // refiltering) and `MIN_FILTERED_NUMBER` has not yet been rewound before it,
+        // schedule a recheck so filtering revisits from that range's start height.
+        let stale_start = {
+            let snap = self.backend.open_read_snapshot()?;
+            let Some(meta) = read_meta_opt(snap.as_ref())? else {
+                return Ok(());
+            };
+            let ranges = read_pending_ranges_in_snapshot(snap.as_ref())?;
+            let min_filtered = read_min_filtered_in_snapshot(snap.as_ref())?;
+            ranges
+                .first()
+                .filter(|range| {
+                    min_filtered >= range.start_number
+                        && !pending_range_is_current(snap.as_ref(), &meta, range).unwrap_or(false)
+                })
+                .map(|range| range.start_number)
+        };
+        if let Some(start) = stale_start {
+            self.schedule_recheck_locked(start)?;
+        }
+
+        Ok(())
     }
 
     fn upgrade_legacy_locked(&self) -> Result<()> {
-        let (total_difficulty, tip_header, genesis_block, legacy_scripts, legacy_starts) = {
+        let (total_difficulty, tip_header, genesis_block, legacy_scripts, legacy_matched_max_end) = {
             let snap = self.backend.open_read_snapshot()?;
             let (diff, tip) = read_last_state_in_snapshot(snap.as_ref())?;
             let genesis = read_genesis_block_in_snapshot(snap.as_ref())?;
             let scripts = read_legacy_filter_scripts(snap.as_ref())?;
-            let starts = read_legacy_filter_script_starts(snap.as_ref())?;
-            (diff, tip, genesis, scripts, starts)
+            let matched_max_end = read_legacy_matched_blocks_max_end(snap.as_ref())?;
+            (diff, tip, genesis, scripts, matched_max_end)
         };
 
         let tip_hash = tip_header.calc_header_hash();
@@ -99,33 +105,22 @@ impl<S: StorageBackend> StorageEngine<S> {
             )?;
         }
 
-        // Convert legacy FILTER_SCRIPTS into first-class WatchedScriptState entries
-        // and preserve previous cursors as repair targets.
+        // Convert v0.5.4 FILTER_SCRIPTS into first-class WatchedScriptState entries
+        // and preserve previous cursors (and any pending MATCHED_BLOCKS end height) as repair targets.
         let mut targets = BTreeMap::new();
-        let mut min_start: Option<u64> = None;
         for (scope, legacy_cursor) in &legacy_scripts {
-            let start_block = legacy_starts
-                .get(scope)
-                .copied()
-                .unwrap_or(0)
-                .min(*legacy_cursor);
-            min_start = Some(min_start.map_or(start_block, |m| m.min(start_block)));
             let watched = WatchedScriptState {
-                start_block,
+                start_block: 0,
                 scanned_block: None,
             };
             write_watched_script(&mut batch, scope, &watched)?;
-            targets.insert(scope.as_bytes().to_vec(), (*legacy_cursor).min(tip_number));
+            let target = (*legacy_cursor).max(legacy_matched_max_end).min(tip_number);
+            targets.insert(scope.as_bytes().to_vec(), target);
         }
 
-        for single_key in LEGACY_SINGLE_META_KEYS {
-            batch.delete(&types::meta_key(single_key));
-        }
-
-        let new_min_filtered = min_start.unwrap_or(0);
         batch.put(
             &types::meta_key(MIN_FILTERED_BLOCK_NUMBER),
-            &new_min_filtered.to_le_bytes(),
+            &0u64.to_le_bytes(),
         );
 
         let meta = ChainIndexMeta {
@@ -133,6 +128,7 @@ impl<S: StorageBackend> StorageEngine<S> {
             accepted_tip_hash: tip_hash.unpack(),
             accepted_tip_number: tip_number,
             accepted_total_difficulty: total_difficulty.to_le_bytes(),
+            recent_window_hash: None,
             index_revision: 1,
             scripts_revision: 1,
             state: IndexState::Repairing {
@@ -171,22 +167,28 @@ fn read_legacy_filter_scripts(snap: &dyn ReadSnapshot) -> Result<Vec<(ScriptKey,
     Ok(scripts)
 }
 
-fn read_legacy_filter_script_starts(snap: &dyn ReadSnapshot) -> Result<BTreeMap<ScriptKey, u64>> {
-    let prefix = types::meta_key(FILTER_SCRIPT_STARTS_KEY);
-    let mut starts = BTreeMap::new();
+fn read_legacy_matched_blocks_max_end(snap: &dyn ReadSnapshot) -> Result<u64> {
+    let prefix = types::meta_key(MATCHED_FILTER_BLOCKS_KEY);
+    let mut max_end = 0u64;
     snap.scan(
         &IteratorStart::From(prefix.clone()),
         IteratorDirection::Forward,
         Some(&prefix),
         &mut |key, value| {
-            let scope = ScriptKey::from_bytes(key[prefix.len()..].to_vec())?;
-            let start = value
-                .try_into()
-                .map(u64::from_be_bytes)
-                .map_err(|_| Error::runtime("invalid legacy filter script start"))?;
-            starts.insert(scope, start);
+            if let (Some(start_bytes), Some(count_bytes)) = (
+                key.get(prefix.len()..prefix.len() + 8)
+                    .and_then(|s| s.try_into().ok()),
+                value.get(..8).and_then(|s| s.try_into().ok()),
+            ) {
+                let start = u64::from_be_bytes(start_bytes);
+                let count = u64::from_le_bytes(count_bytes);
+                if count > 0 {
+                    let end = start.saturating_add(count - 1);
+                    max_end = max_end.max(end);
+                }
+            }
             Ok(ScanControl::Continue)
         },
     )?;
-    Ok(starts)
+    Ok(max_end)
 }

@@ -81,6 +81,10 @@ pub enum IndexState {
     /// All watched scripts are consistent with the accepted chain; queries may be
     /// served from a single native [`crate::storage::ReadSnapshot`].
     Ready,
+    /// Derived coverage was rolled back directly (`rollback_to_block`) while leaving
+    /// the accepted tip unchanged: cell/tx queries return `RepairPending`, while
+    /// capacity queries may still serve a certified retained prefix.
+    RolledBack,
     /// Derived coverage is being rebuilt in place until every remaining script in
     /// `targets` reaches at least its recorded target height and no pending ranges remain.
     Repairing {
@@ -102,6 +106,8 @@ pub struct ChainIndexMeta {
     pub accepted_tip_number: u64,
     /// Little-endian 256-bit total difficulty of the accepted tip.
     pub accepted_total_difficulty: [u8; 32],
+    /// Blake2b-256 hash of the atomically bound `LAST_N_HEADERS` window bytes (`None` if unbound).
+    pub recent_window_hash: Option<[u8; 32]>,
     /// Monotonic revision bumped on every index or chain-state transition.
     pub index_revision: u64,
     /// Monotonic revision bumped on every watched-script catalog change.
@@ -264,65 +270,65 @@ pub(crate) fn range_end(start: u64, count: u64) -> Result<u64> {
         .ok_or_else(|| Error::runtime("pending range overflow"))
 }
 
-pub(crate) fn meta_key(name: &str) -> Vec<u8> {
+pub fn meta_key(name: &str) -> Vec<u8> {
     Key::Meta(name).into_vec()
 }
 
-pub(crate) fn chain_index_meta_key() -> Vec<u8> {
+pub fn chain_index_meta_key() -> Vec<u8> {
     meta_key(CHAIN_INDEX_META_KEY)
 }
 
-pub(crate) fn watched_script_prefix() -> Vec<u8> {
+pub fn watched_script_prefix() -> Vec<u8> {
     meta_key(WATCHED_SCRIPT_PREFIX)
 }
 
-pub(crate) fn watched_script_key(scope: &ScriptKey) -> Vec<u8> {
+pub fn watched_script_key(scope: &ScriptKey) -> Vec<u8> {
     let mut key = watched_script_prefix();
     key.extend_from_slice(scope.as_bytes());
     key
 }
 
-pub(crate) fn pending_range_prefix() -> Vec<u8> {
+pub fn pending_range_prefix() -> Vec<u8> {
     meta_key(PENDING_RANGE_PREFIX)
 }
 
-pub(crate) fn pending_range_key(start_number: u64) -> Vec<u8> {
+pub fn pending_range_key(start_number: u64) -> Vec<u8> {
     let mut key = pending_range_prefix();
     key.extend_from_slice(&start_number.to_be_bytes());
     key
 }
 
-pub(crate) fn canonical_member_prefix() -> Vec<u8> {
+pub fn canonical_member_prefix() -> Vec<u8> {
     meta_key(CANONICAL_MEMBER_PREFIX)
 }
 
-pub(crate) fn canonical_member_key(block_number: u64) -> Vec<u8> {
+pub fn canonical_member_key(block_number: u64) -> Vec<u8> {
     let mut key = canonical_member_prefix();
     key.extend_from_slice(&block_number.to_be_bytes());
     key
 }
 
-pub(crate) fn canonical_tx_key(tx_hash: &packed::Byte32) -> Vec<u8> {
+pub fn canonical_tx_key(tx_hash: &packed::Byte32) -> Vec<u8> {
     let mut key = meta_key(CANONICAL_TX_PREFIX);
     key.extend_from_slice(tx_hash.as_slice());
     key
 }
 
-pub(crate) fn ordinal_body_prefix() -> Vec<u8> {
+pub fn ordinal_body_prefix() -> Vec<u8> {
     meta_key(ORDINAL_BODY_PREFIX)
 }
 
-pub(crate) fn ordinal_body_key(block_hash: &packed::Byte32) -> Vec<u8> {
+pub fn ordinal_body_key(block_hash: &packed::Byte32) -> Vec<u8> {
     let mut key = ordinal_body_prefix();
     key.extend_from_slice(block_hash.as_slice());
     key
 }
 
-pub(crate) fn encode_record<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+pub fn encode_record<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     bincode::serialize(value).map_err(|err| Error::runtime(format!("engine encode error: {err}")))
 }
 
-pub(crate) fn decode_record<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+pub fn decode_record<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     bincode::deserialize(bytes).map_err(|err| Error::runtime(format!("engine decode error: {err}")))
 }
 
