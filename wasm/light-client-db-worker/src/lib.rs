@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::str::FromStr;
 
-use idb::{Database, Transaction, TransactionMode, TransactionResult};
+use idb::{Database, TransactionMode, TransactionResult};
 use light_client_db_common::{
     read_command_payload, write_command_with_payload, DbCommandRequest, DbCommandResponse,
     InputCommand, OutputCommand,
@@ -19,8 +19,8 @@ mod util;
 thread_local! {
     static INPUT_BUFFER: RefCell<Option<SharedArrayBuffer>> = const { RefCell::new(None) };
     static OUTPUT_BUFFER: RefCell<Option<SharedArrayBuffer>> = const { RefCell::new(None) };
-    pub(crate) static GLOBAL_TRANSACTION: RefCell<Option<Transaction>> = const { RefCell::new(None) };
 }
+
 #[wasm_bindgen]
 /// Set `SharedArrayBuffer` used for communicating with light client worker. This must be called before executing `main_loop`
 /// input - The buffer used for sending data from light client worker to db worker
@@ -100,129 +100,7 @@ pub async fn main_loop(log_level: &str) {
             InputCommand::DbRequest => {
                 let db_cmd = read_command_payload(&input_i32_arr, &input_u8_arr).unwrap();
                 let db = db.as_ref().expect("Database not opened yet");
-                let result = handle_db_command(
-                    db,
-                    STORE_NAME,
-                    db_cmd,
-                    |buf| {
-                        input_i32_arr.set_index(0, InputCommand::Waiting as i32);
-                        debug!("Invoking request take while with args {:?}", buf);
-                        write_command_with_payload(
-                            OutputCommand::RequestTakeWhile as i32,
-                            buf,
-                            &output_i32_arr,
-                            &output_u8_arr,
-                        )
-                        .unwrap();
-                        // Sync wait here, so transaction of IndexedDB won't be commited (it will be commited once control flow was returned from sync call stack)
-                        wait_for_command_sync(&input_i32_arr, InputCommand::Waiting).unwrap();
-                        let result =
-                            read_command_payload::<bool>(&input_i32_arr, &input_u8_arr).unwrap();
-                        debug!("Received take while result {}", result);
-                        input_i32_arr.set_index(0, InputCommand::Waiting as i32);
-                        result
-                    },
-                    |buf, value, store| {
-                        let buf = buf.to_vec();
-                        let value = value.to_vec();
-                        input_i32_arr.set_index(0, InputCommand::Waiting as i32);
-                        log::trace!(
-                            "Invoking request filter_map with args key={:?}, value={:?}",
-                            buf,
-                            value
-                        );
-                        write_command_with_payload(
-                            OutputCommand::RequestFilterMap as i32,
-                            (buf.clone(), value.clone()),
-                            &output_i32_arr,
-                            &output_u8_arr,
-                        )
-                        .unwrap();
-                        let input_i32_arr = input_i32_arr.clone();
-                        let input_u8_arr = input_u8_arr.clone();
-                        let output_i32_arr = output_i32_arr.clone();
-                        let output_u8_arr = output_u8_arr.clone();
-
-                        async move {
-                            let result = loop {
-                                let store = store.clone();
-                                match wait_for_command_sync(&input_i32_arr, InputCommand::Waiting)
-                                    .unwrap()
-                                {
-                                    s @ (InputCommand::Waiting
-                                    | InputCommand::OpenDatabase
-                                    | InputCommand::Shutdown
-                                    | InputCommand::BeginReadSnapshot
-                                    | InputCommand::EndReadSnapshot
-                                    | InputCommand::ResponseTakeWhile) => {
-                                        log::warn!(
-                                            "Unreachable branch at light-client-db-worker: {:?}",
-                                            s
-                                        );
-                                        unreachable!()
-                                    }
-                                    // Allow calling other db requests in filter map call
-                                    InputCommand::DbRequest => {
-                                        let db_cmd: DbCommandRequest =
-                                            read_command_payload(&input_i32_arr, &input_u8_arr)
-                                                .unwrap();
-                                        debug!(
-                                            "Received DbCommandRequest\
-                                         when waiting for ResponseTakeWhile: {:?}",
-                                            db_cmd
-                                        );
-                                        let db_result = handle_db_command(
-                                            db,
-                                            STORE_NAME,
-                                            db_cmd,
-                                            |_| panic!("Can't call take while in filter map"),
-                                            |_, _, _| async {
-                                                panic!("Can't call filter map in filter map")
-                                            },
-                                            Some(store),
-                                        )
-                                        .await;
-                                        log::trace!(
-                                            "db command result at filter map: {:?}",
-                                            db_result
-                                        );
-                                        input_i32_arr.set_index(0, InputCommand::Waiting as i32);
-                                        match db_result {
-                                            Ok(o) => write_command_with_payload(
-                                                OutputCommand::DbResponse as i32,
-                                                &o,
-                                                &output_i32_arr,
-                                                &output_u8_arr,
-                                            )
-                                            .unwrap(),
-                                            Err(e) => write_command_with_payload(
-                                                OutputCommand::Error as i32,
-                                                format!("{:?}", e),
-                                                &output_i32_arr,
-                                                &output_u8_arr,
-                                            )
-                                            .unwrap(),
-                                        };
-                                    }
-                                    InputCommand::ResponseFilterMap => {
-                                        let result = read_command_payload::<Option<Vec<u8>>>(
-                                            &input_i32_arr,
-                                            &input_u8_arr,
-                                        )
-                                        .unwrap();
-                                        log::trace!("Received filter map result {:?}", result);
-
-                                        break result;
-                                    }
-                                }
-                            };
-                            input_i32_arr.set_index(0, InputCommand::Waiting as i32);
-                            result
-                        }
-                    },
-                    None,
-                )
-                .await;
+                let result = handle_db_command(db, STORE_NAME, db_cmd, None).await;
                 debug!("db command result: {:?}", result);
                 match result {
                     Ok(o) => write_command_with_payload(
@@ -292,17 +170,8 @@ pub async fn main_loop(log_level: &str) {
                             let response = match db_cmd {
                                 DbCommandRequest::Read { .. }
                                 | DbCommandRequest::ScanPage { .. } => {
-                                    handle_db_command(
-                                        db,
-                                        STORE_NAME,
-                                        db_cmd,
-                                        |_| panic!("Can't call take while in read snapshot"),
-                                        |_, _, _| async {
-                                            panic!("Can't call filter map in read snapshot")
-                                        },
-                                        Some(store.clone()),
-                                    )
-                                    .await
+                                    handle_db_command(db, STORE_NAME, db_cmd, Some(store.clone()))
+                                        .await
                                 }
                                 _ => Err(anyhow::anyhow!(
                                     "Read snapshot only supports Read and ScanPage commands"
@@ -332,9 +201,7 @@ pub async fn main_loop(log_level: &str) {
                         }
                         InputCommand::Waiting
                         | InputCommand::OpenDatabase
-                        | InputCommand::BeginReadSnapshot
-                        | InputCommand::ResponseTakeWhile
-                        | InputCommand::ResponseFilterMap => {
+                        | InputCommand::BeginReadSnapshot => {
                             log::warn!(
                                 "Unexpected command during read snapshot: {:?}",
                                 snapshot_cmd
@@ -382,9 +249,7 @@ pub async fn main_loop(log_level: &str) {
             }
             InputCommand::Shutdown => break,
             InputCommand::Waiting => continue,
-            InputCommand::EndReadSnapshot
-            | InputCommand::ResponseTakeWhile
-            | InputCommand::ResponseFilterMap => unreachable!(),
+            InputCommand::EndReadSnapshot => unreachable!(),
         }
     }
     info!("Db worker main loop exited");

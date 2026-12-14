@@ -18,11 +18,82 @@ use crate::{
     },
     storage::{
         engine::{QuerySnapshot, ScriptKey},
-        extract_raw_data, Key, KeyPrefix, LightClientStorage, ScanControl, StorageWithChainData,
+        extract_raw_data, IteratorDirection, IteratorStart, Key, KeyPrefix, LightClientStorage,
+        ScanControl, StorageWithChainData,
     },
 };
 
-const TX_KEY_SUFFIX_LEN: usize = 17;
+const CELL_KEY_TAIL_LEN: usize = 8;
+const TX_KEY_TAIL_LEN: usize = 9;
+const TX_KEY_SUFFIX_LEN: usize = 8 + TX_KEY_TAIL_LEN;
+
+fn narrow_iter_start_for_block_range(
+    iter_start: IteratorStart,
+    direction: IteratorDirection,
+    prefix: &[u8],
+    tail_len: usize,
+    has_after_cursor: bool,
+    exact_script: bool,
+    block_range: Option<[core::BlockNumber; 2]>,
+) -> IteratorStart {
+    let Some([r0, r1]) = block_range else {
+        return iter_start;
+    };
+    if !exact_script || r0 >= r1 {
+        return iter_start;
+    }
+    match direction {
+        IteratorDirection::Forward => {
+            let mut min_key = Vec::with_capacity(prefix.len() + 8);
+            min_key.extend_from_slice(prefix);
+            min_key.extend_from_slice(&r0.to_be_bytes());
+            if !has_after_cursor {
+                return IteratorStart::From(min_key);
+            }
+            match iter_start {
+                IteratorStart::After(cursor) if cursor < min_key => IteratorStart::From(min_key),
+                other => other,
+            }
+        }
+        IteratorDirection::Reverse => {
+            let mut max_key = Vec::with_capacity(prefix.len() + 8 + tail_len);
+            max_key.extend_from_slice(prefix);
+            max_key.extend_from_slice(&(r1 - 1).to_be_bytes());
+            max_key.resize(prefix.len() + 8 + tail_len, 0xff);
+            if !has_after_cursor {
+                return IteratorStart::From(max_key);
+            }
+            match iter_start {
+                IteratorStart::After(cursor) if cursor > max_key => IteratorStart::From(max_key),
+                other => other,
+            }
+        }
+    }
+}
+
+fn check_block_range(
+    block_number: u64,
+    direction: IteratorDirection,
+    exact_script: bool,
+    block_range: Option<[core::BlockNumber; 2]>,
+) -> Option<ScanControl> {
+    let [r0, r1] = block_range?;
+    if block_number < r0 {
+        if exact_script && direction == IteratorDirection::Reverse {
+            Some(ScanControl::Break)
+        } else {
+            Some(ScanControl::Continue)
+        }
+    } else if block_number >= r1 {
+        if exact_script && direction == IteratorDirection::Forward {
+            Some(ScanControl::Break)
+        } else {
+            Some(ScanControl::Continue)
+        }
+    } else {
+        None
+    }
+}
 
 fn decode_tx_key_suffix(key: &[u8]) -> Option<(u64, u32, u32, crate::storage::CellType)> {
     if key.len() < TX_KEY_SUFFIX_LEN {
@@ -113,6 +184,7 @@ impl<S: LightClientStorage + 'static> LightClientService<S> {
         after_cursor: Option<JsonBytes>,
     ) -> Result<Pagination<Cell>> {
         let scope = query_scope(&search_key);
+        let has_after_cursor = after_cursor.is_some();
         let (prefix, iter_start, iter_direction) = build_query_options(
             &search_key,
             KeyPrefix::CellLockScript,
@@ -142,6 +214,26 @@ impl<S: LightClientStorage + 'static> LightClientService<S> {
 
         let engine = self.storage.engine();
         let query = engine.open_query_snapshot(Some(&scope), false)?;
+        if matches!(filter_block_range, Some([r0, r1]) if r0 >= r1) {
+            return Ok(Pagination {
+                objects: Vec::new(),
+                last_cursor: JsonBytes::default(),
+            });
+        }
+        let exact_script = if filter_block_range.is_some() {
+            query.is_exact_script_match(&scope)?
+        } else {
+            false
+        };
+        let iter_start = narrow_iter_start_for_block_range(
+            iter_start,
+            iter_direction,
+            &prefix,
+            CELL_KEY_TAIL_LEN,
+            has_after_cursor,
+            exact_script,
+            filter_block_range,
+        );
         let mut tx_cache = None;
         let mut cells = Vec::with_capacity(limit.min(1024));
         let mut last_key = Vec::new();
@@ -154,8 +246,6 @@ impl<S: LightClientStorage + 'static> LightClientService<S> {
                 if key.len() < 16 {
                     return Err(Error::runtime("invalid watched cell key"));
                 }
-                let tx_hash = packed::Byte32::from_slice(value)
-                    .map_err(|_| Error::runtime("invalid watched transaction hash"))?;
                 let output_index = u32::from_be_bytes(
                     key[key.len() - 4..]
                         .try_into()
@@ -172,6 +262,17 @@ impl<S: LightClientStorage + 'static> LightClientService<S> {
                         .map_err(|_| Error::runtime("invalid cell block number"))?,
                 );
 
+                if let Some(control) = check_block_range(
+                    block_number,
+                    iter_direction,
+                    exact_script,
+                    filter_block_range,
+                ) {
+                    return Ok(control);
+                }
+
+                let tx_hash = packed::Byte32::from_slice(value)
+                    .map_err(|_| Error::runtime("invalid watched transaction hash"))?;
                 let tx = read_indexed_transaction(
                     &query,
                     &tx_hash,
@@ -237,12 +338,6 @@ impl<S: LightClientStorage + 'static> LightClientService<S> {
                     }
                 }
 
-                if let Some([r0, r1]) = filter_block_range {
-                    if block_number < r0 || block_number >= r1 {
-                        return Ok(ScanControl::Continue);
-                    }
-                }
-
                 last_key = key.to_vec();
                 cells.push(Cell {
                     output: output.into(),
@@ -281,6 +376,7 @@ impl<S: LightClientStorage + 'static> LightClientService<S> {
         after_cursor: Option<JsonBytes>,
     ) -> Result<Pagination<Tx>> {
         let scope = query_scope(&search_key);
+        let has_after_cursor = after_cursor.is_some();
         let (prefix, iter_start, iter_direction) = build_query_options(
             &search_key,
             KeyPrefix::TxLockScript,
@@ -319,6 +415,26 @@ impl<S: LightClientStorage + 'static> LightClientService<S> {
 
         let engine = self.storage.engine();
         let query = engine.open_query_snapshot(Some(&scope), false)?;
+        if matches!(filter_block_range, Some([r0, r1]) if r0 >= r1) {
+            return Ok(Pagination {
+                objects: Vec::new(),
+                last_cursor: JsonBytes::default(),
+            });
+        }
+        let exact_script = if filter_block_range.is_some() {
+            query.is_exact_script_match(&scope)?
+        } else {
+            false
+        };
+        let iter_start = narrow_iter_start_for_block_range(
+            iter_start,
+            iter_direction,
+            &prefix,
+            TX_KEY_TAIL_LEN,
+            has_after_cursor,
+            exact_script,
+            filter_block_range,
+        );
         let mut tx_cache = None;
         let mut last_key = Vec::new();
 
@@ -344,10 +460,13 @@ impl<S: LightClientStorage + 'static> LightClientService<S> {
                     let (block_number, tx_index, io_index, storage_io_type) =
                         decode_tx_key_suffix(key)
                             .ok_or_else(|| Error::runtime("invalid watched transaction key"))?;
-                    if let Some([r0, r1]) = filter_block_range {
-                        if block_number < r0 || block_number >= r1 {
-                            return Ok(ScanControl::Continue);
-                        }
+                    if let Some(control) = check_block_range(
+                        block_number,
+                        iter_direction,
+                        exact_script,
+                        filter_block_range,
+                    ) {
+                        return Ok(control);
                     }
 
                     if let Some(filter_script) = filter_script.as_ref() {
@@ -423,10 +542,13 @@ impl<S: LightClientStorage + 'static> LightClientService<S> {
                     let (block_number, tx_index, io_index, storage_io_type) =
                         decode_tx_key_suffix(key)
                             .ok_or_else(|| Error::runtime("invalid watched transaction key"))?;
-                    if let Some([r0, r1]) = filter_block_range {
-                        if block_number < r0 || block_number >= r1 {
-                            return Ok(ScanControl::Continue);
-                        }
+                    if let Some(control) = check_block_range(
+                        block_number,
+                        iter_direction,
+                        exact_script,
+                        filter_block_range,
+                    ) {
+                        return Ok(control);
                     }
 
                     if let Some(filter_script) = filter_script.as_ref() {
@@ -516,6 +638,28 @@ impl<S: LightClientStorage + 'static> LightClientService<S> {
 
         let engine = self.storage.engine();
         let query = engine.open_query_snapshot(Some(&scope), true)?;
+        if matches!(filter_block_range, Some([r0, r1]) if r0 >= r1) {
+            let certified = query.certified_header();
+            return Ok(CellsCapacity {
+                capacity: 0u64.into(),
+                block_hash: certified.calc_header_hash().unpack(),
+                block_number: certified.raw().number().unpack(),
+            });
+        }
+        let exact_script = if filter_block_range.is_some() {
+            query.is_exact_script_match(&scope)?
+        } else {
+            false
+        };
+        let iter_start = narrow_iter_start_for_block_range(
+            iter_start,
+            iter_direction,
+            &prefix,
+            CELL_KEY_TAIL_LEN,
+            false,
+            exact_script,
+            filter_block_range,
+        );
         let mut tx_cache = None;
         let mut total_capacity: u64 = 0;
 
@@ -527,8 +671,6 @@ impl<S: LightClientStorage + 'static> LightClientService<S> {
                 if key.len() < 16 {
                     return Err(Error::runtime("invalid watched cell key"));
                 }
-                let tx_hash = packed::Byte32::from_slice(value)
-                    .map_err(|_| Error::runtime("invalid watched transaction hash"))?;
                 let output_index = u32::from_be_bytes(
                     key[key.len() - 4..]
                         .try_into()
@@ -545,6 +687,17 @@ impl<S: LightClientStorage + 'static> LightClientService<S> {
                         .map_err(|_| Error::runtime("invalid cell block number"))?,
                 );
 
+                if let Some(control) = check_block_range(
+                    block_number,
+                    iter_direction,
+                    exact_script,
+                    filter_block_range,
+                ) {
+                    return Ok(control);
+                }
+
+                let tx_hash = packed::Byte32::from_slice(value)
+                    .map_err(|_| Error::runtime("invalid watched transaction hash"))?;
                 let tx = read_indexed_transaction(
                     &query,
                     &tx_hash,
@@ -606,12 +759,6 @@ impl<S: LightClientStorage + 'static> LightClientService<S> {
                 let capacity: core::Capacity = output.capacity().unpack();
                 if let Some([r0, r1]) = filter_output_capacity_range {
                     if capacity < r0 || capacity >= r1 {
-                        return Ok(ScanControl::Continue);
-                    }
-                }
-
-                if let Some([r0, r1]) = filter_block_range {
-                    if block_number < r0 || block_number >= r1 {
                         return Ok(ScanControl::Continue);
                     }
                 }
@@ -1014,9 +1161,8 @@ mod tests {
         error::Result,
         service::{Order, ScriptType, SearchKey, SearchKeyFilter, Tx},
         storage::{
-            FilterMapFn, HeaderWithExtension, IteratorDirection, IteratorStart, KVPair, KeyPrefix,
-            LightClientStorage, ReadSnapshot, ScanVisitor, ScriptStatus, SetScriptsCommand,
-            Storage, StorageBackend, TakeWhileFn,
+            HeaderWithExtension, IteratorDirection, IteratorStart, KeyPrefix, LightClientStorage,
+            ReadSnapshot, ScanVisitor, ScriptStatus, SetScriptsCommand, Storage, StorageBackend,
         },
     };
 
@@ -1024,18 +1170,29 @@ mod tests {
     struct TxScanMetrics {
         scan_calls: AtomicUsize,
         keys_examined: AtomicUsize,
+        cell_scan_calls: AtomicUsize,
+        cell_keys_examined: AtomicUsize,
     }
 
     impl TxScanMetrics {
         fn reset(&self) {
             self.scan_calls.store(0, Ordering::SeqCst);
             self.keys_examined.store(0, Ordering::SeqCst);
+            self.cell_scan_calls.store(0, Ordering::SeqCst);
+            self.cell_keys_examined.store(0, Ordering::SeqCst);
         }
 
         fn snapshot(&self) -> (usize, usize) {
             (
                 self.scan_calls.load(Ordering::SeqCst),
                 self.keys_examined.load(Ordering::SeqCst),
+            )
+        }
+
+        fn cell_snapshot(&self) -> (usize, usize) {
+            (
+                self.cell_scan_calls.load(Ordering::SeqCst),
+                self.cell_keys_examined.load(Ordering::SeqCst),
             )
         }
     }
@@ -1061,20 +1218,34 @@ mod tests {
             prefix: Option<&[u8]>,
             visitor: &mut ScanVisitor<'_>,
         ) -> Result<()> {
+            let prefix_byte = prefix.and_then(|p| p.first().copied());
             let is_tx_scan = matches!(
-                prefix.and_then(|p| p.first().copied()),
+                prefix_byte,
                 Some(p) if p == KeyPrefix::TxLockScript as u8 || p == KeyPrefix::TxTypeScript as u8
             );
-            if !is_tx_scan {
-                return self.inner.scan(start, direction, prefix, visitor);
+            let is_cell_scan = matches!(
+                prefix_byte,
+                Some(p) if p == KeyPrefix::CellLockScript as u8 || p == KeyPrefix::CellTypeScript as u8
+            );
+            if is_tx_scan {
+                self.metrics.scan_calls.fetch_add(1, Ordering::SeqCst);
+                let metrics = Arc::clone(&self.metrics);
+                self.inner
+                    .scan(start, direction, prefix, &mut |key, value| {
+                        metrics.keys_examined.fetch_add(1, Ordering::SeqCst);
+                        visitor(key, value)
+                    })
+            } else if is_cell_scan {
+                self.metrics.cell_scan_calls.fetch_add(1, Ordering::SeqCst);
+                let metrics = Arc::clone(&self.metrics);
+                self.inner
+                    .scan(start, direction, prefix, &mut |key, value| {
+                        metrics.cell_keys_examined.fetch_add(1, Ordering::SeqCst);
+                        visitor(key, value)
+                    })
+            } else {
+                self.inner.scan(start, direction, prefix, visitor)
             }
-            self.metrics.scan_calls.fetch_add(1, Ordering::SeqCst);
-            let metrics = Arc::clone(&self.metrics);
-            self.inner
-                .scan(start, direction, prefix, &mut |key, value| {
-                    metrics.keys_examined.fetch_add(1, Ordering::SeqCst);
-                    visitor(key, value)
-                })
         }
     }
 
@@ -1103,10 +1274,6 @@ mod tests {
             self.inner.get(key)
         }
 
-        fn get_many(&self, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
-            self.inner.get_many(keys)
-        }
-
         fn open_read_snapshot(&self) -> Result<Box<dyn ReadSnapshot + '_>> {
             Ok(Box::new(CountingSnapshot {
                 inner: self.inner.open_read_snapshot()?,
@@ -1124,30 +1291,6 @@ mod tests {
 
         fn batch(&self) -> Self::Batch {
             self.inner.batch()
-        }
-
-        fn try_collect_iterator(
-            &self,
-            start: IteratorStart,
-            direction: IteratorDirection,
-            take_while_fn: TakeWhileFn,
-            filter_map_fn: FilterMapFn,
-            limit: usize,
-        ) -> Result<Vec<KVPair>> {
-            self.inner
-                .try_collect_iterator(start, direction, take_while_fn, filter_map_fn, limit)
-        }
-
-        fn collect_iterator(
-            &self,
-            start: IteratorStart,
-            direction: IteratorDirection,
-            take_while_fn: TakeWhileFn,
-            filter_map_fn: FilterMapFn,
-            limit: usize,
-        ) -> Vec<KVPair> {
-            self.inner
-                .collect_iterator(start, direction, take_while_fn, filter_map_fn, limit)
         }
     }
 
@@ -1584,5 +1727,272 @@ mod tests {
             assert!(empty_page.objects.is_empty());
             assert!(empty_page.last_cursor.is_empty());
         }
+    }
+
+    #[test]
+    fn exact_script_block_range_seeks_directly_for_cells_txs_and_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path());
+        let genesis = ckb_chain_spec::consensus::ConsensusBuilder::default()
+            .build()
+            .genesis_block()
+            .clone();
+        storage.init_genesis_block(genesis.data());
+
+        let lock_script = packed::Script::new_builder()
+            .args(vec![0x55u8; 20].pack())
+            .build();
+        storage.update_filter_scripts(
+            vec![ScriptStatus {
+                script: lock_script.clone(),
+                script_type: crate::storage::ScriptType::Lock,
+                block_number: 0,
+            }],
+            SetScriptsCommand::All,
+        );
+
+        let mut parent_hash = genesis.hash();
+        let mut next_number = 1u64;
+        let blocks: Vec<Vec<packed::Transaction>> = (1u64..=50)
+            .map(|n| {
+                vec![TransactionBuilder::default()
+                    .output(
+                        packed::CellOutput::new_builder()
+                            .lock(lock_script.clone())
+                            .capacity(n * 100)
+                            .build(),
+                    )
+                    .output_data(packed::Bytes::default())
+                    .build()
+                    .data()]
+            })
+            .collect();
+        append_indexed_blocks(&storage, &mut parent_hash, &mut next_number, blocks);
+
+        let (counting, metrics) = CountingStorage::new(storage);
+        let service = LightClientService::new(Arc::new(counting));
+        let make_key = |grouped: Option<bool>, range: [u64; 2]| SearchKey {
+            script: lock_script.clone().into(),
+            script_type: ScriptType::Lock,
+            group_by_transaction: grouped,
+            filter: Some(SearchKeyFilter {
+                block_range: Some([range[0].into(), range[1].into()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        // Empty / inverted ranges short-circuit with zero storage scans.
+        for empty_range in [[25, 25], [30, 20]] {
+            metrics.reset();
+            let cells = service
+                .get_cells(make_key(None, empty_range), Order::Asc, 10u32.into(), None)
+                .unwrap();
+            assert!(cells.objects.is_empty());
+            assert!(cells.last_cursor.is_empty());
+            assert_eq!(metrics.cell_snapshot(), (0, 0));
+
+            let txs = service
+                .get_transactions(
+                    make_key(Some(true), empty_range),
+                    Order::Desc,
+                    10u32.into(),
+                    None,
+                )
+                .unwrap();
+            assert!(txs.objects.is_empty());
+            assert!(txs.last_cursor.is_empty());
+            assert_eq!(metrics.snapshot(), (0, 0));
+
+            let cap = service
+                .get_cells_capacity(make_key(None, empty_range))
+                .unwrap();
+            assert_eq!(cap.capacity.value(), 0);
+            assert_eq!(cap.block_number.value(), 50);
+            assert_eq!(metrics.cell_snapshot(), (0, 0));
+        }
+
+        // Exact-script query for [20, 23) across 50 blocks must skip blocks 1..20 and 24..=50.
+        for (descending, expected_blocks) in
+            [(false, vec![20u64, 21, 22]), (true, vec![22u64, 21, 20])]
+        {
+            let make_order = || if descending { Order::Desc } else { Order::Asc };
+            metrics.reset();
+            let cells = service
+                .get_cells(make_key(None, [20, 23]), make_order(), 10u32.into(), None)
+                .unwrap();
+            let got_blocks: Vec<u64> = cells
+                .objects
+                .iter()
+                .map(|c| c.block_number.value())
+                .collect();
+            assert_eq!(got_blocks, expected_blocks);
+            let (cell_calls, cell_keys) = metrics.cell_snapshot();
+            assert_eq!(cell_calls, 1);
+            // 3 matching rows + 1 boundary row triggering early Break = 4 keys (not 23 or 50).
+            assert_eq!(cell_keys, 4);
+
+            for grouped in [true, false] {
+                metrics.reset();
+                let txs = service
+                    .get_transactions(
+                        make_key(Some(grouped), [20, 23]),
+                        make_order(),
+                        10u32.into(),
+                        None,
+                    )
+                    .unwrap();
+                let got_tx_blocks: Vec<u64> = txs
+                    .objects
+                    .iter()
+                    .map(|tx| match tx {
+                        Tx::Grouped(t) => t.block_number.value(),
+                        Tx::Ungrouped(t) => t.block_number.value(),
+                    })
+                    .collect();
+                assert_eq!(got_tx_blocks, expected_blocks);
+                let (tx_calls, tx_keys) = metrics.snapshot();
+                assert_eq!(tx_calls, 1);
+                assert_eq!(tx_keys, 4);
+            }
+        }
+
+        // get_cells_capacity with [20, 23) examines only 4 keys (3 in-range + 1 boundary).
+        metrics.reset();
+        let cap = service
+            .get_cells_capacity(make_key(None, [20, 23]))
+            .unwrap();
+        assert_eq!(cap.capacity.value(), (20 + 21 + 22) * 100);
+        assert_eq!(metrics.cell_snapshot(), (1, 4));
+
+        // Multi-page pagination with after_cursor over [20, 25) in both Asc and Desc.
+        for (descending, expected_blocks) in [
+            (false, vec![20u64, 21, 22, 23, 24]),
+            (true, vec![24u64, 23, 22, 21, 20]),
+        ] {
+            metrics.reset();
+            let mut cursor = None;
+            let mut collected = Vec::new();
+            loop {
+                let order = if descending { Order::Desc } else { Order::Asc };
+                let page = service
+                    .get_cells(make_key(None, [20, 25]), order, 2u32.into(), cursor)
+                    .unwrap();
+                if page.objects.is_empty() {
+                    break;
+                }
+                collected.extend(page.objects.iter().map(|c| c.block_number.value()));
+                cursor = Some(page.last_cursor);
+            }
+            assert_eq!(collected, expected_blocks);
+            let (_, total_keys) = metrics.cell_snapshot();
+            // 5 matching rows across 3 pages (2 + 2 + 1+boundary) + 1 boundary key on the final empty page = 7.
+            assert_eq!(total_keys, 7);
+        }
+    }
+
+    #[test]
+    fn prefix_query_with_longer_sibling_script_and_block_range_scans_both_scripts() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path());
+        let genesis = ckb_chain_spec::consensus::ConsensusBuilder::default()
+            .build()
+            .genesis_block()
+            .clone();
+        storage.init_genesis_block(genesis.data());
+
+        let base_script = packed::Script::new_builder()
+            .args(b"wallet".to_vec().pack())
+            .build();
+        let sibling_script = packed::Script::new_builder()
+            .args(b"wallet-extra".to_vec().pack())
+            .build();
+        storage.update_filter_scripts(
+            vec![
+                ScriptStatus {
+                    script: base_script.clone(),
+                    script_type: crate::storage::ScriptType::Lock,
+                    block_number: 0,
+                },
+                ScriptStatus {
+                    script: sibling_script.clone(),
+                    script_type: crate::storage::ScriptType::Lock,
+                    block_number: 0,
+                },
+            ],
+            SetScriptsCommand::All,
+        );
+
+        let mut parent_hash = genesis.hash();
+        let mut next_number = 1u64;
+        let blocks: Vec<Vec<packed::Transaction>> = (1u64..=10)
+            .map(|n| {
+                let tx_base = TransactionBuilder::default()
+                    .output(
+                        packed::CellOutput::new_builder()
+                            .lock(base_script.clone())
+                            .capacity(n * 10)
+                            .build(),
+                    )
+                    .output_data(packed::Bytes::default())
+                    .build()
+                    .data();
+                let tx_sibling = TransactionBuilder::default()
+                    .output(
+                        packed::CellOutput::new_builder()
+                            .lock(sibling_script.clone())
+                            .capacity(n * 100)
+                            .build(),
+                    )
+                    .output_data(packed::Bytes::default())
+                    .build()
+                    .data();
+                vec![tx_base, tx_sibling]
+            })
+            .collect();
+        append_indexed_blocks(&storage, &mut parent_hash, &mut next_number, blocks);
+
+        let service = LightClientService::new(Arc::new(storage));
+        let make_prefix_key = |grouped: Option<bool>| SearchKey {
+            script: base_script.clone().into(),
+            script_type: ScriptType::Lock,
+            group_by_transaction: grouped,
+            filter: Some(SearchKeyFilter {
+                block_range: Some([4u64.into(), 7u64.into()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        // Both base_script (blocks 4,5,6) and sibling_script (blocks 4,5,6) must be returned!
+        for descending in [false, true] {
+            let make_order = || if descending { Order::Desc } else { Order::Asc };
+            let cells = service
+                .get_cells(make_prefix_key(None), make_order(), 20u32.into(), None)
+                .unwrap();
+            assert_eq!(cells.objects.len(), 6);
+            let mut blocks_seen: Vec<u64> = cells
+                .objects
+                .iter()
+                .map(|c| c.block_number.value())
+                .collect();
+            blocks_seen.sort_unstable();
+            assert_eq!(blocks_seen, vec![4, 4, 5, 5, 6, 6]);
+
+            for grouped in [true, false] {
+                let txs = service
+                    .get_transactions(
+                        make_prefix_key(Some(grouped)),
+                        make_order(),
+                        20u32.into(),
+                        None,
+                    )
+                    .unwrap();
+                assert_eq!(txs.objects.len(), 6);
+            }
+        }
+
+        let cap = service.get_cells_capacity(make_prefix_key(None)).unwrap();
+        assert_eq!(cap.capacity.value(), (4 + 5 + 6) * (10 + 100));
     }
 }

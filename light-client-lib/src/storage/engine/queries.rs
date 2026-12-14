@@ -89,6 +89,32 @@ impl QuerySnapshot<'_> {
     pub fn tx_provenance(&self, tx_hash: &packed::Byte32) -> Result<Option<CanonicalTxProvenance>> {
         tx_provenance_in_snapshot(self.snapshot.as_ref(), &self.meta, tx_hash)
     }
+
+    /// Return `true` when `scope` is an exact registered watched script with no
+    /// strictly longer registered sibling sharing its raw script prefix.
+    ///
+    /// When `true`, every derived cell/tx key under `scope`'s prefix has a fixed
+    /// script prefix length followed immediately by big-endian `block_number`,
+    /// enabling direct `block_range` key seeking and early stop.
+    pub fn is_exact_script_match(&self, scope: &ScriptKey) -> Result<bool> {
+        let (query_script, query_type) = scope.decode()?;
+        let raw_prefix = extract_raw_data(&query_script);
+        let all_scripts = read_all_watched_scripts_in_snapshot(self.snapshot.as_ref())?;
+        let mut exact_found = false;
+        for registered_scope in all_scripts.keys() {
+            let (reg_script, reg_type) = registered_scope.decode()?;
+            if reg_type != query_type {
+                continue;
+            }
+            let reg_raw = extract_raw_data(&reg_script);
+            if reg_raw.as_slice() == raw_prefix.as_slice() {
+                exact_found = true;
+            } else if reg_raw.starts_with(&raw_prefix) {
+                return Ok(false);
+            }
+        }
+        Ok(exact_found)
+    }
 }
 
 impl<S: StorageBackend> StorageEngine<S> {

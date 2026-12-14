@@ -14,24 +14,13 @@ use ckb_types::{
 use rocksdb::{
     ops::Delete,
     prelude::{Get, Iterate, Open, Put, WriteOps},
-    Direction, IteratorMode, Options, Snapshot, WriteBatch, DB,
+    Options, Snapshot, WriteBatch, DB,
 };
 
-use super::super::backend::{
-    BatchWriter, FilterMapFn, ReadSnapshot, ScanControl, ScanVisitor, StorageBackend, TakeWhileFn,
-};
+use super::super::backend::{BatchWriter, ReadSnapshot, ScanControl, ScanVisitor, StorageBackend};
 use super::super::storage_trait::LightClientStorage;
-use super::iterator::{IteratorDirection, IteratorStart, KVPair};
+use super::iterator::{IteratorDirection, IteratorStart};
 use crate::error::Result;
-
-impl From<IteratorDirection> for Direction {
-    fn from(dir: IteratorDirection) -> Self {
-        match dir {
-            IteratorDirection::Forward => Direction::Forward,
-            IteratorDirection::Reverse => Direction::Reverse,
-        }
-    }
-}
 
 #[derive(Clone)]
 pub struct Storage {
@@ -149,10 +138,6 @@ impl ReadSnapshot for RocksDbReadSnapshot<'_> {
 impl StorageBackend for Storage {
     type Batch = Batch;
 
-    fn get_many(&self, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
-        self.open_read_snapshot()?.get_many(keys)
-    }
-
     fn open_read_snapshot(&self) -> Result<Box<dyn ReadSnapshot + '_>> {
         Ok(Box::new(RocksDbReadSnapshot {
             snapshot: self.snapshot(),
@@ -161,56 +146,6 @@ impl StorageBackend for Storage {
 
     fn engine_write_lock(&self) -> Option<&Mutex<()>> {
         Some(&self.write_lock)
-    }
-
-    fn try_collect_iterator(
-        &self,
-        start: IteratorStart,
-        direction: IteratorDirection,
-        take_while_fn: TakeWhileFn,
-        filter_map_fn: FilterMapFn,
-        limit: usize,
-    ) -> Result<Vec<KVPair>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let snapshot = self.snapshot();
-        // Construct through Snapshot so the iterator borrows the snapshot,
-        // rather than only the database referenced by its read options.
-        let mut iterator = snapshot.raw_iterator();
-        match direction {
-            IteratorDirection::Forward => iterator.seek(start.key()),
-            IteratorDirection::Reverse => iterator.seek_for_prev(start.key()),
-        }
-        let mut result = Vec::new();
-        while result.len() < limit {
-            if !iterator.valid() {
-                // Invalid means either exhaustion or a read failure, including
-                // a failure on the previous advance after collecting rows.
-                iterator.status()?;
-                break;
-            }
-            let key = iterator.key().expect("valid iterator has a key");
-            let value = iterator.value().expect("valid iterator has a value");
-            if !(start.should_skip_first() && key == start.key()) {
-                if !take_while_fn(key) {
-                    break;
-                }
-                if let Some(value) = filter_map_fn(key, value) {
-                    result.push(KVPair {
-                        key: key.to_vec(),
-                        value,
-                    });
-                }
-            }
-            if result.len() < limit {
-                match direction {
-                    IteratorDirection::Forward => iterator.next(),
-                    IteratorDirection::Reverse => iterator.prev(),
-                }
-            }
-        }
-        Ok(result)
     }
 
     fn get(&self, key: Vec<u8>) -> Result<Option<Vec<u8>>> {
@@ -241,32 +176,6 @@ impl StorageBackend for Storage {
 
     fn batch(&self) -> Self::Batch {
         Storage::batch(self)
-    }
-
-    fn collect_iterator(
-        &self,
-        start: IteratorStart,
-        direction: IteratorDirection,
-        take_while_fn: TakeWhileFn,
-        filter_map_fn: FilterMapFn,
-        limit: usize,
-    ) -> Vec<KVPair> {
-        let rocksdb_direction: Direction = direction.into();
-        let mode = IteratorMode::From(start.key(), rocksdb_direction);
-        let snapshot = self.snapshot();
-
-        snapshot
-            .iterator(mode)
-            .filter(|(key, _)| !(start.should_skip_first() && key.as_ref() == start.key()))
-            .take_while(|(key, _)| take_while_fn(key))
-            .filter_map(|(key, value)| {
-                filter_map_fn(&key, &value).map(|transformed_value| KVPair {
-                    key: key.to_vec(),
-                    value: transformed_value,
-                })
-            })
-            .take(limit)
-            .collect()
     }
 }
 
