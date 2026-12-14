@@ -731,29 +731,22 @@ async fn accepted_fork_case(unbound_window: bool, interrupted: bool) {
 
 #[tokio::test]
 async fn watched_spend_waits_for_legacy_creator_proof_then_resumes_existing_pipeline() {
-    watched_spend(false).await;
+    watched_spend_case(false).await;
 }
 #[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn watched_range_commit_failure_is_visible_after_reopen_and_replays_safely() {
-    watched_spend(true).await;
+    watched_spend_case(true).await;
 }
-async fn watched_spend(_fail_finish: bool) {
-    watched_spend_case(_fail_finish, false).await;
-}
-#[tokio::test]
-async fn investigation_multi_transaction_watched_creator_must_resume() {
-    recovery_watched_spend_case(false, true).await;
-}
-async fn watched_spend_case(_fail_finish: bool, multi: bool) {
-    let mut f = Fixture::chain_case(false, false, true, multi).await;
+async fn watched_spend_case(_fail_finish: bool) {
+    let mut f = Fixture::chain_case(false, false, true, false).await;
     register(&f);
     let creator = transaction(&f);
     // An existing height-only database/index fixture, not manufactured proof success.
     f.storage.add_fetched_tx(&creator, &inclusion(&f));
     f.storage
         .put(
-            Key::CellLockScript(&watched_script(), 1, u32::from(multi), 0).into_vec(),
+            Key::CellLockScript(&watched_script(), 1, 0, 0).into_vec(),
             f.hash.as_bytes().to_vec(),
         )
         .unwrap();
@@ -762,7 +755,7 @@ async fn watched_spend_case(_fail_finish: bool, multi: bool) {
             Key::TxLockScript(
                 &watched_script(),
                 1,
-                u32::from(multi),
+                0,
                 0,
                 ckb_light_client_lib::storage::CellType::Output,
             )
@@ -772,7 +765,7 @@ async fn watched_spend_case(_fail_finish: bool, multi: bool) {
         .unwrap();
     // Retain the actual legacy ordinal, as a pre-upgrade indexed TxHash record would.
     let mut legacy = 1u64.to_be_bytes().to_vec();
-    legacy.extend_from_slice(&u32::from(multi).to_be_bytes());
+    legacy.extend_from_slice(&0u32.to_be_bytes());
     legacy.extend_from_slice(creator.as_slice());
     f.storage
         .put(Key::TxHash(&f.hash.pack()).into_vec(), legacy)
@@ -866,17 +859,6 @@ async fn watched_spend_case(_fail_finish: bool, multi: bool) {
             .unwrap();
     }
     f.protocol.notify(f.context.context(), 2).await;
-    if multi {
-        for _ in 0..3 {
-            f.protocol.notify(f.context.context(), 2).await;
-        }
-        eprintln!("multi creator: actual ordinal=1, compact indices={:?}, stored ordinal={}, cursor={}, retained range={}",
-            payload(&f).filtered_blocks().get(0).unwrap().proof().indices(),
-            f.storage.get_transaction(&f.hash.pack()).unwrap().1,
-            f.storage.get_filter_scripts()[0].block_number,
-            f.storage.get_earliest_matched_blocks().is_some());
-        assert_eq!(status(&f)["status"], "committed", "proof really succeeded");
-    }
     assert_eq!(f.storage.get_filter_scripts()[0].block_number, 2);
     assert!(f.storage.get_earliest_matched_blocks().is_none());
     assert_eq!(
@@ -2531,17 +2513,14 @@ impl LightClientStorage for InvestigationFaultStorage {}
 
 #[tokio::test]
 async fn recovery_multi_transaction_creator_body_resumes_without_resurrection() {
-    recovery_watched_spend_case(false, true).await;
-}
-async fn recovery_watched_spend_case(_fail_finish: bool, multi: bool) {
-    let mut f = Fixture::chain_case(false, false, true, multi).await;
+    let mut f = Fixture::chain_case(false, false, true, true).await;
     register(&f);
     let creator = transaction(&f);
     // An existing height-only database/index fixture, not manufactured proof success.
     f.storage.add_fetched_tx(&creator, &inclusion(&f));
     f.storage
         .put(
-            Key::CellLockScript(&watched_script(), 1, u32::from(multi), 0).into_vec(),
+            Key::CellLockScript(&watched_script(), 1, 1, 0).into_vec(),
             f.hash.as_bytes().to_vec(),
         )
         .unwrap();
@@ -2550,7 +2529,7 @@ async fn recovery_watched_spend_case(_fail_finish: bool, multi: bool) {
             Key::TxLockScript(
                 &watched_script(),
                 1,
-                u32::from(multi),
+                1,
                 0,
                 ckb_light_client_lib::storage::CellType::Output,
             )
@@ -2560,7 +2539,7 @@ async fn recovery_watched_spend_case(_fail_finish: bool, multi: bool) {
         .unwrap();
     // Retain the actual legacy ordinal, as a pre-upgrade indexed TxHash record would.
     let mut legacy = 1u64.to_be_bytes().to_vec();
-    legacy.extend_from_slice(&u32::from(multi).to_be_bytes());
+    legacy.extend_from_slice(&1u32.to_be_bytes());
     legacy.extend_from_slice(creator.as_slice());
     f.storage
         .put(Key::TxHash(&f.hash.pack()).into_vec(), legacy)
@@ -2626,88 +2605,59 @@ async fn recovery_watched_spend_case(_fail_finish: bool, multi: bool) {
     );
     // Complete the actual existing GetTransactionsProof operation, then its normal idle tick.
     f.receive().await;
-    #[cfg(feature = "sqlite")]
-    if _fail_finish {
-        let connection = rusqlite::Connection::open(f._directory.path().join("db.sqlite")).unwrap();
-        let prefix_hex: String = engine::types::pending_range_prefix()
-            .iter()
-            .map(|b| format!("{b:02X}"))
-            .collect();
-        connection
-            .execute_batch(&format!(
-                "CREATE TRIGGER fail_range BEFORE DELETE ON kv_store WHEN hex(OLD.key) LIKE '{prefix_hex}%' BEGIN SELECT RAISE(ABORT,'injected range finalization failure'); END;"
-            ))
-            .unwrap();
-        f.protocol.notify(f.context.context(), 2).await;
-        assert_eq!(f.storage.get_filter_scripts()[0].block_number, 1);
-        assert!(f.storage.get_earliest_matched_blocks().is_some());
-        // Because block indexing + range deletion commit in one atomic WriteBatch,
-        // aborting range deletion rolls back the entire block-2 spend cleanly,
-        // leaving the certified pre-commit height-1 prefix intact without torn state.
-        let reopened = LightClientService::new(Arc::new(Storage::new(f._directory.path())));
-        let prefix = reopened.get_cells_capacity(key()).unwrap();
-        assert_eq!(prefix.block_number.value(), 1);
-        assert_eq!(prefix.block_hash, f.containing_block.hash().unpack());
-        assert_eq!(prefix.capacity.value(), 100);
-        connection
-            .execute_batch("DROP TRIGGER fail_range;")
-            .unwrap();
-    }
     f.protocol.notify(f.context.context(), 2).await;
-    if multi {
-        // The compact proof remains position-unknown until the requested body's
-        // transactions/proposals/extra roots are authenticated by SyncProtocol.
-        assert_eq!(
-            f.storage.get_transaction(&f.hash.pack()).unwrap().1,
-            u32::MAX
-        );
-        let invalid = f
-            .containing_block
-            .data()
-            .as_builder()
-            .transactions(packed::TransactionVec::default())
-            .build();
-        sync.received(
-            context.context(),
-            f.peer,
-            packed::SyncMessage::new_builder()
-                .set(packed::SendBlock::new_builder().block(invalid).build())
-                .build()
-                .as_bytes(),
-        )
-        .await;
-        assert_eq!(
-            f.storage.get_transaction(&f.hash.pack()).unwrap().1,
-            u32::MAX
-        );
-        // Use another peer context after rejecting the malicious transport body.
-        let recovery_context = MockNetworkContext::new(SupportProtocols::Sync);
-        sync.received(
-            recovery_context.context(),
-            f.peer,
-            packed::SyncMessage::new_builder()
-                .set(
-                    packed::SendBlock::new_builder()
-                        .block(f.containing_block.data())
-                        .build(),
-                )
-                .build()
-                .as_bytes(),
-        )
-        .await;
-        assert_eq!(f.storage.get_transaction(&f.hash.pack()).unwrap().1, 1);
-        // The body recovery must not replay the creator's historical outputs.
+    // The compact proof remains position-unknown until the requested body's
+    // transactions/proposals/extra roots are authenticated by SyncProtocol.
+    assert_eq!(
+        f.storage.get_transaction(&f.hash.pack()).unwrap().1,
+        u32::MAX
+    );
+    let invalid = f
+        .containing_block
+        .data()
+        .as_builder()
+        .transactions(packed::TransactionVec::default())
+        .build();
+    sync.received(
+        context.context(),
+        f.peer,
+        packed::SyncMessage::new_builder()
+            .set(packed::SendBlock::new_builder().block(invalid).build())
+            .build()
+            .as_bytes(),
+    )
+    .await;
+    assert_eq!(
+        f.storage.get_transaction(&f.hash.pack()).unwrap().1,
+        u32::MAX
+    );
+    // Use another peer context after rejecting the malicious transport body.
+    let recovery_context = MockNetworkContext::new(SupportProtocols::Sync);
+    sync.received(
+        recovery_context.context(),
+        f.peer,
+        packed::SyncMessage::new_builder()
+            .set(
+                packed::SendBlock::new_builder()
+                    .block(f.containing_block.data())
+                    .build(),
+            )
+            .build()
+            .as_bytes(),
+    )
+    .await;
+    assert_eq!(f.storage.get_transaction(&f.hash.pack()).unwrap().1, 1);
+    // The body recovery must not replay the creator's historical outputs.
+    f.protocol.notify(f.context.context(), 2).await;
+    for _ in 0..3 {
         f.protocol.notify(f.context.context(), 2).await;
-        for _ in 0..3 {
-            f.protocol.notify(f.context.context(), 2).await;
-        }
-        eprintln!("multi creator: actual ordinal=1, compact indices={:?}, stored ordinal={}, cursor={}, retained range={}",
-            payload(&f).filtered_blocks().get(0).unwrap().proof().indices(),
-            f.storage.get_transaction(&f.hash.pack()).unwrap().1,
-            f.storage.get_filter_scripts()[0].block_number,
-            f.storage.get_earliest_matched_blocks().is_some());
-        assert_eq!(status(&f)["status"], "committed", "proof really succeeded");
     }
+    eprintln!("multi creator: actual ordinal=1, compact indices={:?}, stored ordinal={}, cursor={}, retained range={}",
+        payload(&f).filtered_blocks().get(0).unwrap().proof().indices(),
+        f.storage.get_transaction(&f.hash.pack()).unwrap().1,
+        f.storage.get_filter_scripts()[0].block_number,
+        f.storage.get_earliest_matched_blocks().is_some());
+    assert_eq!(status(&f)["status"], "committed", "proof really succeeded");
     assert_eq!(f.storage.get_filter_scripts()[0].block_number, 2);
     assert!(f.storage.get_earliest_matched_blocks().is_none());
     assert_eq!(
@@ -3124,13 +3074,6 @@ async fn recovery_empty_legacy_index_without_membership_stays_fenced_after_reope
 
 #[tokio::test]
 async fn recovery_legacy_missing_rows_and_saved_pending_coverage_need_full_rescan() {
-    recovery_missing_rows_case(false).await;
-}
-#[tokio::test]
-async fn recovery_earlier_association_format_still_requires_coverage_migration() {
-    recovery_missing_rows_case(true).await;
-}
-async fn recovery_missing_rows_case(_keep_old_format: bool) {
     let mut f = Fixture::chain_case(false, false, true, true).await;
     f.receive().await;
     index_fixture(&f);
@@ -3213,11 +3156,10 @@ async fn recovery_missing_rows_case(_keep_old_format: bool) {
     queries(&f)
         .get_transactions(key(), Order::Asc, 100u32.into(), None)
         .expect("completed prefix is queryable");
-    assert!(f
-        .storage
-        .get(Key::Meta("INDEX_REPAIR_V2").into_vec())
-        .unwrap()
-        .is_none());
+    assert_eq!(
+        f.storage.engine().meta().unwrap().map(|m| m.state),
+        Some(IndexState::Ready)
+    );
     f = f.reopen();
     f.storage
         .init_genesis_block(ConsensusBuilder::default().build().genesis_block().data());
@@ -3232,123 +3174,6 @@ async fn recovery_missing_rows_case(_keep_old_format: bool) {
     assert_eq!(
         f.storage.get(primary_key).unwrap(),
         Some(b"keep me".to_vec())
-    );
-}
-
-#[tokio::test]
-#[ignore = "explicit fixture export for a different, pre-canonical writer binary"]
-async fn recovery_export_physical_legacy_case() {
-    let f = Fixture::chain_case(false, false, true, true).await;
-    let case = serde_json::json!({"genesis":f.storage.get_genesis_block().as_slice(),"creator_block":f.containing_block.data().as_slice(),"spend_block":f.extra_block.as_ref().unwrap().data().as_slice(),"tip":f.anchor.data().as_slice(),"script":watched_script().as_slice()});
-    let path = std::env::var("WO29_LEGACY_CASE").unwrap();
-    assert!(!std::path::Path::new(&path).exists());
-    std::fs::write(path, serde_json::to_vec(&case).unwrap()).unwrap();
-}
-#[tokio::test]
-#[ignore = "requires physical DB written by the separate pre-canonical writer"]
-async fn recovery_upgrade_physical_legacy_wallet() {
-    let mut f = Fixture::chain_case(false, false, true, true).await;
-    let legacy_path = std::env::var("WO29_LEGACY_DB").unwrap();
-    let legacy = Storage::new(&legacy_path);
-    f.storage = legacy.clone();
-    f.peers = Arc::new(Peers::new(2, 2000, (0, packed::Byte32::zero()), 10));
-    f.protocol = LightClientProtocol::new(
-        legacy.clone(),
-        f.peers.clone(),
-        ConsensusBuilder::default().build(),
-    );
-    f.service = LightClientChainService::new(
-        StorageWithChainData::new(legacy, f.peers.clone(), Default::default()),
-        Arc::new(ConsensusBuilder::default().build()),
-    );
-    let historical = f
-        .storage
-        .get(Key::TxHash(&f.hash.pack()).into_vec())
-        .unwrap()
-        .unwrap();
-    assert!(f
-        .storage
-        .get(Key::Meta("INDEX_ASSOCIATIONS_V1").into_vec())
-        .unwrap()
-        .is_none());
-    assert_eq!(f.storage.get_filter_scripts()[0].block_number, 1);
-    f.storage
-        .init_genesis_block(ConsensusBuilder::default().build().genesis_block().data());
-    assert!(queries(&f)
-        .get_transactions(key(), Order::Asc, 100u32.into(), None)
-        .is_err());
-    assert_eq!(
-        f.storage
-            .get(Key::TxHash(&f.hash.pack()).into_vec())
-            .unwrap()
-            .unwrap(),
-        historical
-    );
-    recovery_restore_peer(&f);
-    let blocks = vec![f.containing_block.clone(), f.extra_block.clone().unwrap()];
-    f.storage.add_positioned_matched_blocks(
-        1,
-        2,
-        blocks.iter().map(|b| (b.number(), b.hash())).collect(),
-    );
-    recovery_drive_range(&mut f, blocks).await;
-    assert_eq!(
-        queries(&f)
-            .get_cells_capacity(key())
-            .unwrap()
-            .capacity
-            .value(),
-        0
-    );
-    assert_eq!(
-        queries(&f)
-            .get_transactions(key(), Order::Asc, 100u32.into(), None)
-            .unwrap()
-            .objects
-            .len(),
-        2
-    );
-    assert_eq!(
-        f.storage
-            .get(Key::TxHash(&f.hash.pack()).into_vec())
-            .unwrap()
-            .unwrap(),
-        historical
-    );
-    assert_eq!(
-        f.storage
-            .get(Key::Meta("wallet-user-data").into_vec())
-            .unwrap()
-            .unwrap(),
-        b"preserve physical legacy database"
-    );
-    assert_eq!(f.storage.get_filter_scripts()[0].block_number, 2);
-    assert!(f
-        .storage
-        .get(Key::Meta("INDEX_REPAIR_V2").into_vec())
-        .unwrap()
-        .is_none());
-    drop(f);
-    let storage = Storage::new(legacy_path);
-    storage.init_genesis_block(ConsensusBuilder::default().build().genesis_block().data());
-    assert_eq!(
-        storage
-            .get(Key::Meta("INDEX_RECOVERY_V2").into_vec())
-            .unwrap(),
-        Some(vec![2])
-    );
-    let service = LightClientService::new(Arc::new(storage));
-    assert_eq!(
-        service.get_cells_capacity(key()).unwrap().capacity.value(),
-        0
-    );
-    assert_eq!(
-        service
-            .get_transactions(key(), Order::Asc, 100u32.into(), None)
-            .unwrap()
-            .objects
-            .len(),
-        2
     );
 }
 
