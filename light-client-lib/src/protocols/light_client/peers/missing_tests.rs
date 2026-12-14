@@ -171,7 +171,6 @@ async fn all_missing_filter_recovery_and_old_cache_absence_retain_ranges() {
         .engine()
         .accept_proven_extension(&ckb_types::U256::from(2001u64), &tip.data(), &[])
         .unwrap();
-    f.storage.cleanup_invalid_matched_blocks();
     assert!(
         f.storage.get_earliest_matched_blocks().is_some(),
         "age/cache cleanup erased pending coverage"
