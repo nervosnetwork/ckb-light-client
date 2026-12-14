@@ -1254,3 +1254,42 @@ fn concurrent_writers_and_readers_preserve_monotonic_revisions_and_snapshot_cons
         20
     );
 }
+
+#[test]
+fn genesis_intra_block_spend_removes_spent_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let script_a = test_script(b"genesis-creator");
+    let script_b = test_script(b"genesis-spender");
+    let tx_a = tx_with_output(&script_a, 1000);
+    let tx_b = tx_spending(tx_a.hash(), 0, &script_b, 900);
+    let genesis = build_block(0, packed::Byte32::zero(), vec![tx_a.clone(), tx_b.clone()]);
+
+    let engine = StorageEngine::open(Storage::new(dir.path())).unwrap();
+    engine.init_genesis(&genesis.data()).unwrap();
+    engine
+        .set_scripts(
+            vec![
+                ScriptStatus {
+                    script: script_a.clone(),
+                    script_type: ScriptType::Lock,
+                    block_number: 0,
+                },
+                ScriptStatus {
+                    script: script_b.clone(),
+                    script_type: ScriptType::Lock,
+                    block_number: 0,
+                },
+            ],
+            SetScriptsCommand::All,
+        )
+        .unwrap();
+
+    assert!(
+        live_cell_tx_hashes(&engine, &script_a, ScriptType::Lock).is_empty(),
+        "output spent within genesis block must not remain live"
+    );
+    assert_eq!(
+        live_cell_tx_hashes(&engine, &script_b, ScriptType::Lock),
+        vec![tx_b.hash()]
+    );
+}

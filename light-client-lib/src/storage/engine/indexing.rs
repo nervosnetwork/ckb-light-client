@@ -770,7 +770,7 @@ pub(crate) fn verify_block_body_integrity(block: &packed::Block) -> Result<()> {
     Ok(())
 }
 
-fn write_block_derived_rows<B: BatchWriter>(
+pub(crate) fn write_block_derived_rows<B: BatchWriter>(
     batch: &mut B,
     block: &packed::Block,
     eligible_scripts: &HashSet<(packed::Script, ScriptType)>,

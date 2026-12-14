@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use ckb_types::{core::BlockNumber, packed};
 
 use super::{
-    index_block_rows_for_scripts_without_inputs, read_all_watched_scripts_in_snapshot,
+    index_genesis_block_rows_for_scripts, read_all_watched_scripts_in_snapshot,
     read_genesis_block_in_snapshot, read_min_filtered_in_snapshot, read_pending_ranges_in_snapshot,
     repair_targets_satisfied, require_meta_in_snapshot, types, write_meta, write_watched_script,
     IndexState, ScriptKey, StorageEngine, WatchedScriptState,
@@ -273,7 +273,7 @@ impl<S: StorageBackend> StorageEngine<S> {
         }
         if !genesis_scripts_to_index.is_empty() {
             if let Some(genesis_block) = &genesis_block_opt {
-                index_block_rows_for_scripts_without_inputs(
+                index_genesis_block_rows_for_scripts(
                     &mut batch,
                     genesis_block,
                     &genesis_scripts_to_index,

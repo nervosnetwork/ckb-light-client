@@ -24,7 +24,7 @@ mod upgrade;
 mod tests;
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Mutex, MutexGuard},
 };
 
@@ -39,10 +39,10 @@ use ckb_types::{
 use crate::{
     error::{Error, Result},
     storage::{
-        BatchWriter, CellIndex, CellType, HeaderWithExtension, IteratorDirection, IteratorStart,
-        Key, KeyPrefix, OutputIndex, ReadSnapshot, ScanControl, ScriptType, StorageBackend,
-        TxIndex, Value, WrappedBlockView, GENESIS_BLOCK_KEY, LAST_N_HEADERS_KEY, LAST_STATE_KEY,
-        MAX_CHECK_POINT_INDEX, MIN_FILTERED_BLOCK_NUMBER,
+        BatchWriter, HeaderWithExtension, IteratorDirection, IteratorStart, Key, KeyPrefix,
+        ReadSnapshot, ScanControl, ScriptType, StorageBackend, TxIndex, Value, WrappedBlockView,
+        GENESIS_BLOCK_KEY, LAST_N_HEADERS_KEY, LAST_STATE_KEY, MAX_CHECK_POINT_INDEX,
+        MIN_FILTERED_BLOCK_NUMBER,
     },
 };
 
@@ -388,12 +388,8 @@ impl<S: StorageBackend> StorageEngine<S> {
 
         if let Some(genesis_block) = genesis_block_opt.as_ref() {
             if !genesis_scripts.is_empty() {
-                // Re-index genesis block outputs for scripts starting at 0 in the same batch.
-                index_block_rows_for_scripts_without_inputs(
-                    &mut batch,
-                    genesis_block,
-                    &genesis_scripts,
-                )?;
+                // Re-index genesis block outputs and intra-genesis spends in the same batch.
+                index_genesis_block_rows_for_scripts(&mut batch, genesis_block, &genesis_scripts)?;
                 for (scope, _, _) in &genesis_scripts {
                     let updated = WatchedScriptState {
                         start_block: 0,
@@ -704,92 +700,26 @@ pub(crate) fn repair_targets_satisfied(
     true
 }
 
-/// Index genesis block outputs (block 0 has no prior-block inputs) for the given scripts.
-pub(crate) fn index_block_rows_for_scripts_without_inputs<B: BatchWriter>(
+/// Index genesis block outputs and intra-genesis spends for the given scripts.
+pub(crate) fn index_genesis_block_rows_for_scripts<B: BatchWriter>(
     batch: &mut B,
     block: &packed::Block,
     target_scripts: &[(ScriptKey, packed::Script, ScriptType)],
 ) -> Result<()> {
-    let header = block.header();
-    let block_number: u64 = header.raw().number().unpack();
-    let mut lock_set = HashMap::new();
-    let mut type_set = HashMap::new();
-    for (_, script, script_type) in target_scripts {
-        match script_type {
-            ScriptType::Lock => {
-                lock_set.insert(script.as_slice().to_vec(), script.clone());
-            }
-            ScriptType::Type => {
-                type_set.insert(script.as_slice().to_vec(), script.clone());
-            }
-        }
-    }
-    let mut matched_any = false;
-    for (tx_index, tx) in block.transactions().into_iter().enumerate() {
-        let tx_hash = tx.calc_tx_hash();
-        let mut tx_matched = false;
-        for (output_index, output) in tx.raw().outputs().into_iter().enumerate() {
-            let lock_script = output.lock();
-            if lock_set.contains_key(lock_script.as_slice()) {
-                tx_matched = true;
-                batch.put(
-                    &Key::CellLockScript(
-                        &lock_script,
-                        block_number,
-                        tx_index as TxIndex,
-                        output_index as OutputIndex,
-                    )
-                    .into_vec(),
-                    tx_hash.as_slice(),
-                );
-                batch.put(
-                    &Key::TxLockScript(
-                        &lock_script,
-                        block_number,
-                        tx_index as TxIndex,
-                        output_index as CellIndex,
-                        CellType::Output,
-                    )
-                    .into_vec(),
-                    tx_hash.as_slice(),
-                );
-            }
-            if let Some(type_script) = output.type_().to_opt() {
-                if type_set.contains_key(type_script.as_slice()) {
-                    tx_matched = true;
-                    batch.put(
-                        &Key::CellTypeScript(
-                            &type_script,
-                            block_number,
-                            tx_index as TxIndex,
-                            output_index as OutputIndex,
-                        )
-                        .into_vec(),
-                        tx_hash.as_slice(),
-                    );
-                    batch.put(
-                        &Key::TxTypeScript(
-                            &type_script,
-                            block_number,
-                            tx_index as TxIndex,
-                            output_index as CellIndex,
-                            CellType::Output,
-                        )
-                        .into_vec(),
-                        tx_hash.as_slice(),
-                    );
-                }
-            }
-        }
-        if tx_matched {
-            matched_any = true;
-            let value: Vec<u8> = Value::Transaction(block_number, tx_index as TxIndex, &tx).into();
-            batch.put(&Key::TxHash(&tx_hash).into_vec(), &value);
-            write_tx_provenance(batch, &tx_hash, &header, true, tx_index as u32)?;
-        }
-    }
+    let eligible_scripts: HashSet<(packed::Script, ScriptType)> = target_scripts
+        .iter()
+        .map(|(_, script, script_type)| {
+            let st = match script_type {
+                ScriptType::Lock => ScriptType::Lock,
+                ScriptType::Type => ScriptType::Type,
+            };
+            (script.clone(), st)
+        })
+        .collect();
+    let matched_any =
+        indexing::write_block_derived_rows(batch, block, &eligible_scripts, &HashMap::new())?;
     if matched_any {
-        write_canonical_member(batch, &header);
+        write_canonical_member(batch, &block.header());
     }
     Ok(())
 }
