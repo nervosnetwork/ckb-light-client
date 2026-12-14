@@ -17,6 +17,7 @@ mod chain;
 mod indexing;
 mod queries;
 mod scripts;
+mod store;
 pub mod types;
 mod upgrade;
 
@@ -24,14 +25,17 @@ mod upgrade;
 mod tests;
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::BTreeMap,
     sync::{Mutex, MutexGuard},
 };
 
 use ckb_types::{
-    core::{BlockNumber, HeaderView},
+    core::{
+        cell::{CellMeta, CellStatus},
+        BlockNumber, HeaderView, TransactionInfo,
+    },
     packed,
-    prelude::{Builder, Entity, IntoBlockView, Pack, PackVec, Unpack},
+    prelude::{Entity, IntoBlockView, IntoHeaderView, IntoTransactionView, Pack, Unpack},
     utilities::{build_filter_data, calc_filter_hash},
     U256,
 };
@@ -40,13 +44,13 @@ use crate::{
     error::{Error, Result},
     storage::{
         BatchWriter, HeaderWithExtension, IteratorDirection, IteratorStart, Key, KeyPrefix,
-        ReadSnapshot, ScanControl, ScriptType, StorageBackend, TxIndex, Value, WrappedBlockView,
-        GENESIS_BLOCK_KEY, LAST_N_HEADERS_KEY, LAST_STATE_KEY, MAX_CHECK_POINT_INDEX,
-        MIN_FILTERED_BLOCK_NUMBER,
+        ScanControl, ScriptType, StorageBackend, TxIndex, Value, WrappedBlockView,
+        GENESIS_BLOCK_KEY, LAST_N_HEADERS_KEY, MAX_CHECK_POINT_INDEX, MIN_FILTERED_BLOCK_NUMBER,
     },
 };
 
-pub use queries::QuerySnapshot;
+pub use queries::{IndexedCellEntry, IndexedTxEntry, QuerySnapshot};
+pub(crate) use store::*;
 pub use types::{
     resolver_index, CanonicalTransaction, CanonicalTxProvenance, ChainIndexMeta, HeaderCheckError,
     IndexState, PendingMatch, PendingRange, ScriptKey, WatchedScriptState,
@@ -225,10 +229,181 @@ impl<S: StorageBackend> StorageEngine<S> {
         read_last_state_in_snapshot(snap.as_ref())
     }
 
+    /// Read the recent header window (`LAST_N_HEADERS`) from a single snapshot.
+    pub fn last_n_headers(&self) -> Result<Vec<(u64, packed::Byte32)>> {
+        let snap = self.backend.open_read_snapshot()?;
+        let data = snap
+            .get(&types::meta_key(LAST_N_HEADERS_KEY))?
+            .ok_or_else(|| Error::runtime("last n headers not initialized"))?;
+        parse_recent_window(&data)
+    }
+
     /// Read the minimum filtered block number from a single snapshot.
     pub fn min_filtered_block_number(&self) -> Result<BlockNumber> {
         let snap = self.backend.open_read_snapshot()?;
         read_min_filtered_in_snapshot(snap.as_ref())
+    }
+
+    /// Update the minimum filtered block number atomically under the engine write lock.
+    pub fn set_min_filtered_block_number(&self, block_number: BlockNumber) -> Result<()> {
+        let _guard = self.lock_writer()?;
+        self.backend.put(
+            types::meta_key(MIN_FILTERED_BLOCK_NUMBER),
+            block_number.to_le_bytes().to_vec(),
+        )
+    }
+
+    /// Persist a fetched header in the historical availability cache.
+    pub fn save_fetched_header(&self, hwe: &HeaderWithExtension) -> Result<()> {
+        let _guard = self.lock_writer()?;
+        let mut batch = self.backend.batch();
+        let block_hash = hwe.header.calc_header_hash();
+        batch.put(&Key::BlockHash(&block_hash).into_vec(), &hwe.to_vec());
+        batch.put(
+            &Key::BlockNumber(hwe.header.raw().number().unpack()).into_vec(),
+            block_hash.as_slice(),
+        );
+        batch.commit()
+    }
+
+    /// Persist a fetched transaction in the unverified availability cache (never certifies membership).
+    pub fn save_fetched_tx(
+        &self,
+        tx: &packed::Transaction,
+        hwe: &HeaderWithExtension,
+    ) -> Result<()> {
+        let _guard = self.lock_writer()?;
+        let mut batch = self.backend.batch();
+        let block_hash = hwe.header.calc_header_hash();
+        let block_number: u64 = hwe.header.raw().number().unpack();
+        batch.put(&Key::BlockHash(&block_hash).into_vec(), &hwe.to_vec());
+        batch.put(
+            &Key::BlockNumber(block_number).into_vec(),
+            block_hash.as_slice(),
+        );
+        let tx_hash = tx.calc_tx_hash();
+        let tx_index = u32::MAX;
+        let key = Key::TxHash(&tx_hash).into_vec();
+        let value: Vec<u8> = Value::Transaction(block_number, tx_index as TxIndex, tx).into();
+        batch.put(&key, &value);
+        write_tx_provenance(&mut batch, &tx_hash, &hwe.header, false, u32::MAX)?;
+        batch.commit()
+    }
+
+    /// Persist an unbound pending range record (used by legacy/test fixtures).
+    pub fn save_unbound_pending_range(
+        &self,
+        start_number: u64,
+        blocks_count: u64,
+        matched_blocks: Vec<(packed::Byte32, bool)>,
+    ) -> Result<()> {
+        if matched_blocks.is_empty() {
+            return Err(Error::config("matched blocks must not be empty"));
+        }
+        let _guard = self.lock_writer()?;
+        let range = PendingRange {
+            start_number,
+            blocks_count,
+            anchor_header: Vec::new(),
+            scripts_revision: 0,
+            matches: matched_blocks
+                .into_iter()
+                .enumerate()
+                .map(|(offset, (hash, proved))| PendingMatch {
+                    block_number: start_number.saturating_add(offset as u64),
+                    block_hash: hash.unpack(),
+                    indexed: proved,
+                })
+                .collect(),
+        };
+        let encoded = types::encode_record(&range)?;
+        self.backend
+            .put(types::pending_range_key(start_number), encoded)
+    }
+
+    /// Delete a pending range record by its starting block number.
+    pub fn delete_pending_range(&self, start_number: u64) -> Result<()> {
+        let _guard = self.lock_writer()?;
+        self.backend.delete(&types::pending_range_key(start_number))
+    }
+
+    /// Read a cached header by hash (verifying its hash matches).
+    pub fn cached_header(&self, hash: &packed::Byte32) -> Result<Option<HeaderView>> {
+        let snap = self.backend.open_read_snapshot()?;
+        let Some(bytes) = snap.get(&Key::BlockHash(hash).into_vec())? else {
+            return Ok(None);
+        };
+        let Some(header) = bytes
+            .get(..packed::Header::TOTAL_SIZE)
+            .and_then(|slice| packed::Header::from_slice(slice).ok())
+            .map(IntoHeaderView::into_view)
+        else {
+            return Ok(None);
+        };
+        Ok((header.hash() == *hash).then_some(header))
+    }
+
+    /// Read an optional block extension attached to a stored header.
+    pub fn block_extension(&self, hash: &packed::Byte32) -> Result<Option<packed::Bytes>> {
+        let snap = self.backend.open_read_snapshot()?;
+        let Some(bytes) = snap.get(&Key::BlockHash(hash).into_vec())? else {
+            return Ok(None);
+        };
+        if bytes.len() > packed::Header::TOTAL_SIZE {
+            let ext = packed::Bytes::from_slice(&bytes[packed::Header::TOTAL_SIZE..])
+                .map_err(|_| Error::runtime("invalid stored block extension"))?;
+            Ok(Some(ext))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Read the historical height-to-hash cache (does not assert accepted-chain membership).
+    pub fn historical_block_hash(
+        &self,
+        block_number: BlockNumber,
+    ) -> Result<Option<packed::Byte32>> {
+        let snap = self.backend.open_read_snapshot()?;
+        Ok(snap
+            .get(&Key::BlockNumber(block_number).into_vec())?
+            .and_then(|bytes| packed::Byte32::from_slice(&bytes).ok()))
+    }
+
+    /// Resolve a live cell's metadata from canonical transaction storage (shared across all backends).
+    pub fn cell_status(&self, out_point: &packed::OutPoint) -> CellStatus {
+        if let Ok(Some(stored)) = self.canonical_transaction(&out_point.tx_hash()) {
+            let block_number = stored.number;
+            let tx_index = stored.index;
+            let tx = stored.transaction;
+            let header = stored.header.into_view();
+            let block_hash = header.hash();
+            let output_index = out_point.index().unpack();
+            let tx_index = resolver_index(&tx, tx_index);
+            let tx = tx.into_view();
+            if let Some(cell_output) = tx.outputs().get(output_index) {
+                let output_data = tx
+                    .outputs_data()
+                    .get(output_index)
+                    .expect("output_data's index should be same as output")
+                    .raw_data();
+                let output_data_data_hash = packed::CellOutput::calc_data_hash(&output_data);
+                let cell_meta = CellMeta {
+                    out_point: out_point.clone(),
+                    cell_output,
+                    transaction_info: Some(TransactionInfo {
+                        block_hash,
+                        block_epoch: header.epoch(),
+                        block_number,
+                        index: tx_index as usize,
+                    }),
+                    data_bytes: output_data.len() as u64,
+                    mem_cell_data: Some(output_data),
+                    mem_cell_data_hash: Some(output_data_data_hash),
+                };
+                return CellStatus::Live(cell_meta);
+            }
+        }
+        CellStatus::Unknown
     }
 
     /// Read checkpoints starting from `start_index` up to `limit` entries.
@@ -427,299 +602,4 @@ impl<S: StorageBackend> StorageEngine<S> {
         write_meta(&mut batch, &meta)?;
         batch.commit()
     }
-}
-
-// ============================================================================
-// Shared internal snapshot readers and batch writers
-// ============================================================================
-
-pub(crate) fn read_meta_opt(snap: &dyn ReadSnapshot) -> Result<Option<ChainIndexMeta>> {
-    match snap.get(&types::chain_index_meta_key())? {
-        Some(bytes) => {
-            let meta: ChainIndexMeta = types::decode_record(&bytes)?;
-            if meta.format_version != CHAIN_INDEX_FORMAT_VERSION {
-                return Err(Error::canonical_state_rebuild_required(format!(
-                    "unsupported chain index format version: {}",
-                    meta.format_version
-                )));
-            }
-            Ok(Some(meta))
-        }
-        None => Ok(None),
-    }
-}
-
-pub(crate) fn require_meta_in_snapshot(snap: &dyn ReadSnapshot) -> Result<ChainIndexMeta> {
-    read_meta_opt(snap)?.ok_or_else(|| {
-        Error::canonical_state_rebuild_required(
-            "watched index metadata missing; initialize or repair storage in-place before querying",
-        )
-    })
-}
-
-pub(crate) fn write_meta<B: BatchWriter>(batch: &mut B, meta: &ChainIndexMeta) -> Result<()> {
-    let encoded = types::encode_record(meta)?;
-    batch.put(&types::chain_index_meta_key(), &encoded);
-    Ok(())
-}
-
-pub(crate) fn write_watched_script<B: BatchWriter>(
-    batch: &mut B,
-    scope: &ScriptKey,
-    state: &WatchedScriptState,
-) -> Result<()> {
-    let encoded = types::encode_record(state)?;
-    batch.put(&types::watched_script_key(scope), &encoded);
-    Ok(())
-}
-
-pub(crate) fn read_watched_script_in_snapshot(
-    snap: &dyn ReadSnapshot,
-    scope: &ScriptKey,
-) -> Result<Option<WatchedScriptState>> {
-    match snap.get(&types::watched_script_key(scope))? {
-        Some(bytes) => Ok(Some(types::decode_record(&bytes)?)),
-        None => Ok(None),
-    }
-}
-
-pub(crate) fn read_all_watched_scripts_in_snapshot(
-    snap: &dyn ReadSnapshot,
-) -> Result<BTreeMap<ScriptKey, WatchedScriptState>> {
-    let prefix = types::watched_script_prefix();
-    let mut scripts = BTreeMap::new();
-    snap.scan(
-        &IteratorStart::From(prefix.clone()),
-        IteratorDirection::Forward,
-        Some(&prefix),
-        &mut |key, value| {
-            let scope = ScriptKey::from_bytes(key[prefix.len()..].to_vec())?;
-            let state: WatchedScriptState = types::decode_record(value)?;
-            scripts.insert(scope, state);
-            Ok(ScanControl::Continue)
-        },
-    )?;
-    Ok(scripts)
-}
-
-pub(crate) fn read_pending_ranges_in_snapshot(
-    snap: &dyn ReadSnapshot,
-) -> Result<Vec<PendingRange>> {
-    let prefix = types::pending_range_prefix();
-    let mut ranges = Vec::new();
-    snap.scan(
-        &IteratorStart::From(prefix.clone()),
-        IteratorDirection::Forward,
-        Some(&prefix),
-        &mut |_key, value| {
-            let range: PendingRange = types::decode_record(value)?;
-            ranges.push(range);
-            Ok(ScanControl::Continue)
-        },
-    )?;
-    Ok(ranges)
-}
-
-pub(crate) fn has_pending_ranges_in_snapshot(snap: &dyn ReadSnapshot) -> Result<bool> {
-    let prefix = types::pending_range_prefix();
-    let mut found = false;
-    snap.scan(
-        &IteratorStart::From(prefix.clone()),
-        IteratorDirection::Forward,
-        Some(&prefix),
-        &mut |_key, _value| {
-            found = true;
-            Ok(ScanControl::Break)
-        },
-    )?;
-    Ok(found)
-}
-
-pub(crate) fn read_min_filtered_in_snapshot(snap: &dyn ReadSnapshot) -> Result<u64> {
-    match snap.get(&types::meta_key(MIN_FILTERED_BLOCK_NUMBER))? {
-        Some(bytes) => bytes
-            .as_slice()
-            .try_into()
-            .map(u64::from_le_bytes)
-            .map_err(|_| Error::runtime("invalid min filtered block number")),
-        None => Ok(0),
-    }
-}
-
-pub(crate) fn read_last_state_in_snapshot(
-    snap: &dyn ReadSnapshot,
-) -> Result<(U256, packed::Header)> {
-    let data = snap
-        .get(&types::meta_key(LAST_STATE_KEY))?
-        .ok_or_else(|| Error::runtime("missing accepted state"))?;
-    parse_last_state(&data)
-}
-
-pub(crate) fn parse_last_state(data: &[u8]) -> Result<(U256, packed::Header)> {
-    let diff_bytes: [u8; 32] = data
-        .get(..32)
-        .and_then(|slice| slice.try_into().ok())
-        .ok_or_else(|| Error::runtime("invalid accepted total difficulty"))?;
-    let total_difficulty = U256::from_le_bytes(&diff_bytes);
-    let header = data
-        .get(32..)
-        .and_then(|slice| packed::Header::from_slice(slice).ok())
-        .ok_or_else(|| Error::runtime("invalid accepted tip header"))?;
-    Ok((total_difficulty, header))
-}
-
-pub(crate) fn read_bound_recent_window_in_snapshot(
-    snap: &dyn ReadSnapshot,
-    meta: &ChainIndexMeta,
-) -> Result<Option<Vec<(u64, packed::Byte32)>>> {
-    let Some(expected_hash) = meta.recent_window_hash else {
-        return Ok(None);
-    };
-    let Some(window) = snap.get(&types::meta_key(LAST_N_HEADERS_KEY))? else {
-        return Ok(None);
-    };
-    if ckb_hash::blake2b_256(&window) != expected_hash {
-        return Ok(None);
-    }
-    if !window.len().is_multiple_of(40) {
-        return Err(Error::runtime("invalid recent header window length"));
-    }
-    let mut parsed = Vec::with_capacity(window.len() / 40);
-    for chunk in window.chunks_exact(40) {
-        let number = u64::from_le_bytes(
-            chunk[..8]
-                .try_into()
-                .map_err(|_| Error::runtime("invalid recent window height"))?,
-        );
-        let hash = packed::Byte32::from_slice(&chunk[8..])
-            .map_err(|_| Error::runtime("invalid recent window hash"))?;
-        parsed.push((number, hash));
-    }
-    Ok(Some(parsed))
-}
-
-pub(crate) fn write_last_state<B: BatchWriter>(
-    batch: &mut B,
-    total_difficulty: &U256,
-    tip_header: &packed::Header,
-    recent: &[HeaderView],
-) -> [u8; 32] {
-    let mut state_bytes = total_difficulty.to_le_bytes().to_vec();
-    state_bytes.extend_from_slice(tip_header.as_slice());
-    batch.put(&types::meta_key(LAST_STATE_KEY), &state_bytes);
-
-    let mut window_bytes = Vec::with_capacity(recent.len() * 40);
-    for header in recent {
-        window_bytes.extend_from_slice(&header.number().to_le_bytes());
-        window_bytes.extend_from_slice(header.hash().as_slice());
-    }
-    let window_hash = ckb_hash::blake2b_256(&window_bytes);
-    batch.put(&types::meta_key(LAST_N_HEADERS_KEY), &window_bytes);
-    window_hash
-}
-
-pub(crate) fn write_canonical_member<B: BatchWriter>(batch: &mut B, header: &packed::Header) {
-    let number: u64 = header.raw().number().unpack();
-    let hash = header.calc_header_hash();
-    batch.put(&types::canonical_member_key(number), hash.as_slice());
-}
-
-pub(crate) fn write_tx_provenance<B: BatchWriter>(
-    batch: &mut B,
-    tx_hash: &packed::Byte32,
-    header: &packed::Header,
-    verified: bool,
-    tx_index: u32,
-) -> Result<()> {
-    let prov = CanonicalTxProvenance {
-        verified,
-        block_number: header.raw().number().unpack(),
-        block_hash: header.calc_header_hash().unpack(),
-        tx_index,
-    };
-    let encoded = types::encode_record(&prov)?;
-    batch.put(&types::canonical_tx_key(tx_hash), &encoded);
-    Ok(())
-}
-
-pub(crate) fn read_genesis_block_in_snapshot(snap: &dyn ReadSnapshot) -> Result<packed::Block> {
-    let genesis_data = snap
-        .get(&types::meta_key(GENESIS_BLOCK_KEY))?
-        .ok_or_else(|| Error::runtime("genesis block not initialized"))?;
-    let genesis_hash = genesis_data
-        .get(..32)
-        .and_then(|slice| packed::Byte32::from_slice(slice).ok())
-        .ok_or_else(|| Error::runtime("invalid stored genesis block hash"))?;
-    let header_bytes = snap
-        .get(&Key::BlockHash(&genesis_hash).into_vec())?
-        .ok_or_else(|| Error::runtime("missing stored genesis header"))?;
-    let genesis_header = header_bytes
-        .get(..packed::Header::TOTAL_SIZE)
-        .and_then(|slice| packed::Header::from_slice(slice).ok())
-        .ok_or_else(|| Error::runtime("invalid stored genesis header"))?;
-
-    let tx_hashes_bytes = &genesis_data[32..];
-    if !tx_hashes_bytes.len().is_multiple_of(32) {
-        return Err(Error::runtime("invalid stored genesis tx hashes"));
-    }
-    let mut transactions = Vec::with_capacity(tx_hashes_bytes.len() / 32);
-    for chunk in tx_hashes_bytes.chunks_exact(32) {
-        let tx_hash = packed::Byte32::from_slice(chunk)
-            .map_err(|_| Error::runtime("invalid genesis tx hash"))?;
-        let tx_bytes = snap
-            .get(&Key::TxHash(&tx_hash).into_vec())?
-            .ok_or_else(|| Error::runtime("missing stored genesis transaction"))?;
-        let tx = tx_bytes
-            .get(12..)
-            .and_then(|slice| packed::Transaction::from_slice(slice).ok())
-            .ok_or_else(|| Error::runtime("invalid stored genesis transaction"))?;
-        transactions.push(tx);
-    }
-    Ok(packed::Block::new_builder()
-        .header(genesis_header)
-        .transactions(transactions.pack())
-        .build())
-}
-
-pub(crate) fn repair_targets_satisfied(
-    targets: &BTreeMap<Vec<u8>, u64>,
-    scripts: &BTreeMap<ScriptKey, WatchedScriptState>,
-) -> bool {
-    for (scope_bytes, target) in targets {
-        let Ok(scope) = ScriptKey::from_bytes(scope_bytes.clone()) else {
-            continue;
-        };
-        let Some(state) = scripts.get(&scope) else {
-            // Deleted scripts no longer block repair completion.
-            continue;
-        };
-        if state.effective_cursor() < *target {
-            return false;
-        }
-    }
-    true
-}
-
-/// Index genesis block outputs and intra-genesis spends for the given scripts.
-pub(crate) fn index_genesis_block_rows_for_scripts<B: BatchWriter>(
-    batch: &mut B,
-    block: &packed::Block,
-    target_scripts: &[(ScriptKey, packed::Script, ScriptType)],
-) -> Result<()> {
-    let eligible_scripts: HashSet<(packed::Script, ScriptType)> = target_scripts
-        .iter()
-        .map(|(_, script, script_type)| {
-            let st = match script_type {
-                ScriptType::Lock => ScriptType::Lock,
-                ScriptType::Type => ScriptType::Type,
-            };
-            (script.clone(), st)
-        })
-        .collect();
-    let matched_any =
-        indexing::write_block_derived_rows(batch, block, &eligible_scripts, &HashMap::new())?;
-    if matched_any {
-        write_canonical_member(batch, &block.header());
-    }
-    Ok(())
 }

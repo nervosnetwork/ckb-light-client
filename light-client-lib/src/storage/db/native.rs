@@ -4,12 +4,8 @@ use std::{
 };
 
 use ckb_types::{
-    core::{
-        cell::{CellMeta, CellProvider, CellStatus},
-        TransactionInfo,
-    },
-    packed::{CellOutput, OutPoint},
-    prelude::*,
+    core::cell::{CellProvider, CellStatus},
+    packed::OutPoint,
 };
 use rocksdb::{
     ops::Delete,
@@ -186,41 +182,7 @@ impl LightClientStorage for Storage {}
 impl CellProvider for Storage {
     // assume all cells are live and load data eagerly
     fn cell(&self, out_point: &OutPoint, _eager_load: bool) -> CellStatus {
-        if let Ok(Some(stored)) = crate::storage::engine::StorageEngine::attached(self)
-            .canonical_transaction(&out_point.tx_hash())
-        {
-            let block_number = stored.number;
-            let tx_index = stored.index;
-            let tx = stored.transaction;
-            let header = stored.header.into_view();
-            let block_hash = header.hash();
-            let output_index = out_point.index().unpack();
-            let tx_index = crate::storage::engine::resolver_index(&tx, tx_index);
-            let tx = tx.into_view();
-            if let Some(cell_output) = tx.outputs().get(output_index) {
-                let output_data = tx
-                    .outputs_data()
-                    .get(output_index)
-                    .expect("output_data's index should be same as output")
-                    .raw_data();
-                let output_data_data_hash = CellOutput::calc_data_hash(&output_data);
-                let cell_meta = CellMeta {
-                    out_point: out_point.clone(),
-                    cell_output,
-                    transaction_info: Some(TransactionInfo {
-                        block_hash,
-                        block_epoch: header.epoch(),
-                        block_number,
-                        index: tx_index as usize,
-                    }),
-                    data_bytes: output_data.len() as u64,
-                    mem_cell_data: Some(output_data),
-                    mem_cell_data_hash: Some(output_data_data_hash),
-                };
-                return CellStatus::Live(cell_meta);
-            }
-        }
-        CellStatus::Unknown
+        self.engine().cell_status(out_point)
     }
 }
 
