@@ -1,4 +1,7 @@
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+};
 
 use ckb_types::{
     core::{
@@ -33,6 +36,7 @@ impl From<IteratorDirection> for Direction {
 #[derive(Clone)]
 pub struct Storage {
     pub(crate) db: Arc<DB>,
+    write_lock: Arc<Mutex<()>>,
 }
 
 impl Storage {
@@ -43,7 +47,10 @@ impl Storage {
         opts.set_write_buffer_size(128 * 1024 * 1024);
         opts.set_max_write_buffer_number(2);
         let db = Arc::new(DB::open(&opts, path).expect("Failed to open rocksdb"));
-        Self { db }
+        Self {
+            db,
+            write_lock: Arc::new(Mutex::new(())),
+        }
     }
 
     fn batch(&self) -> Batch {
@@ -150,6 +157,10 @@ impl StorageBackend for Storage {
         Ok(Box::new(RocksDbReadSnapshot {
             snapshot: self.snapshot(),
         }))
+    }
+
+    fn engine_write_lock(&self) -> Option<&Mutex<()>> {
+        Some(&self.write_lock)
     }
 
     fn try_collect_iterator(
@@ -266,7 +277,8 @@ impl LightClientStorage for Storage {}
 impl CellProvider for Storage {
     // assume all cells are live and load data eagerly
     fn cell(&self, out_point: &OutPoint, _eager_load: bool) -> CellStatus {
-        if let Ok(Some(stored)) = crate::storage::canonical::transaction(self, &out_point.tx_hash())
+        if let Ok(Some(stored)) = crate::storage::engine::StorageEngine::attached(self)
+            .canonical_transaction(&out_point.tx_hash())
         {
             let block_number = stored.number;
             let tx_index = stored.index;
@@ -274,7 +286,7 @@ impl CellProvider for Storage {
             let header = stored.header.into_view();
             let block_hash = header.hash();
             let output_index = out_point.index().unpack();
-            let tx_index = crate::storage::canonical::resolver_index(&tx, tx_index);
+            let tx_index = crate::storage::engine::resolver_index(&tx, tx_index);
             let tx = tx.into_view();
             if let Some(cell_output) = tx.outputs().get(output_index) {
                 let output_data = tx

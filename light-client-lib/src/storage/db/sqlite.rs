@@ -30,6 +30,7 @@ const MAX_IDLE_READ_CONNS: usize = 4;
 pub struct Storage {
     pub(crate) conn: Arc<Mutex<Connection>>,
     read_pool: Arc<Mutex<Vec<Connection>>>,
+    write_lock: Arc<Mutex<()>>,
     db_path: Arc<PathBuf>,
 }
 
@@ -59,6 +60,7 @@ impl Storage {
         Self {
             conn: Arc::new(Mutex::new(conn)),
             read_pool: Arc::new(Mutex::new(vec![read_conn])),
+            write_lock: Arc::new(Mutex::new(())),
             db_path: Arc::new(db_path),
         }
     }
@@ -375,6 +377,10 @@ impl StorageBackend for Storage {
         }))
     }
 
+    fn engine_write_lock(&self) -> Option<&Mutex<()>> {
+        Some(&self.write_lock)
+    }
+
     fn try_collect_iterator(
         &self,
         start: IteratorStart,
@@ -514,7 +520,8 @@ impl LightClientStorage for Storage {}
 impl CellProvider for Storage {
     // assume all cells are live and load data eagerly
     fn cell(&self, out_point: &OutPoint, _eager_load: bool) -> CellStatus {
-        if let Ok(Some(stored)) = crate::storage::canonical::transaction(self, &out_point.tx_hash())
+        if let Ok(Some(stored)) = crate::storage::engine::StorageEngine::attached(self)
+            .canonical_transaction(&out_point.tx_hash())
         {
             let block_number = stored.number;
             let tx_index = stored.index;
@@ -522,7 +529,7 @@ impl CellProvider for Storage {
             let header = stored.header.into_view();
             let block_hash = header.hash();
             let output_index = out_point.index().unpack();
-            let tx_index = crate::storage::canonical::resolver_index(&tx, tx_index);
+            let tx_index = crate::storage::engine::resolver_index(&tx, tx_index);
             let tx = tx.into_view();
             if let Some(cell_output) = tx.outputs().get(output_index) {
                 let output_data = tx

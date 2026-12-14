@@ -369,7 +369,11 @@ async fn no_match_filter_case(pending: bool, stale: bool) {
                 false,
             )],
         );
-        crate::storage::canonical::coverage::prepare(chain.client_storage()).unwrap();
+        chain
+            .client_storage()
+            .engine()
+            .prepare_earliest_range()
+            .unwrap();
         let mut active = peers.matched_blocks().write().await;
         let old_hash = snapshot.get_block_hash(min_filtered_block_number).unwrap();
         active.insert(
@@ -408,7 +412,11 @@ async fn no_match_filter_case(pending: bool, stale: bool) {
             "stale cache must not block a completed no-match recheck"
         );
         assert!(
-            crate::storage::canonical::query_context(chain.client_storage()).is_ok(),
+            chain
+                .client_storage()
+                .engine()
+                .open_query_snapshot(None, false)
+                .is_ok(),
             "saved goal must complete without waiting for a new block"
         );
         return;
@@ -879,15 +887,17 @@ async fn test_block_filter_notify_recover_matched_blocks() {
     };
     let unproved_block_hash = H256(rand::random()).pack();
     let proved_block_hash = proved_header.hash();
-    crate::storage::canonical::store_proved_header(
-        chain.client_storage(),
-        &crate::storage::HeaderWithExtension {
-            header: proved_header.data(),
-            extension: None,
-        },
-        &chain.client_storage().get_tip_header(),
-    )
-    .unwrap();
+    chain
+        .client_storage()
+        .engine()
+        .store_proved_header(
+            &crate::storage::HeaderWithExtension {
+                header: proved_header.data(),
+                extension: None,
+            },
+            &chain.client_storage().get_tip_header(),
+        )
+        .unwrap();
     let matched_blocks = vec![
         (2, unproved_block_hash.clone()),
         (3, proved_block_hash.clone()),
