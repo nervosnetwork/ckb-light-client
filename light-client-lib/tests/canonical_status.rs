@@ -9,9 +9,10 @@ use ckb_light_client_lib::{
     protocols::{LastState, LightClientProtocol, Peers, PendingTxs, ProveRequest, ProveState},
     service::{FetchStatus, LightClientChainService, LightClientService, Order, SearchKey},
     storage::{
+        engine::{self, IndexState, ScriptKey},
         BatchWriter, FilterMapFn, HeaderWithExtension, IteratorDirection, IteratorStart, KVPair,
-        Key, LightClientStorage, ScriptStatus, ScriptType, SetScriptsCommand, Storage,
-        StorageBackend, StorageWithChainData, TakeWhileFn,
+        Key, LightClientStorage, ReadSnapshot, ScanVisitor, ScriptStatus, ScriptType,
+        SetScriptsCommand, Storage, StorageBackend, StorageWithChainData, TakeWhileFn,
     },
 };
 use ckb_merkle_mountain_range::{leaf_index_to_pos, util::MemMMR};
@@ -401,12 +402,15 @@ async fn legacy_reopen_recovers_configured_genesis_without_guessing_historical_m
     let f = Fixture::new(false, false).await;
     let genesis = f.storage.get_genesis_block();
     let hash = genesis.transactions().get(0).unwrap().calc_tx_hash();
-    let mut binding = Key::Meta("TX_BLOCK_V1:").into_vec();
-    binding.extend_from_slice(hash.as_slice());
-    let mut member = Key::Meta("CHAIN_BLOCK_V1:").into_vec();
-    member.extend_from_slice(&0u64.to_be_bytes());
-    f.storage.delete(&binding).unwrap();
-    f.storage.delete(&member).unwrap();
+    f.storage
+        .delete(&engine::types::canonical_tx_key(&hash))
+        .unwrap();
+    f.storage
+        .delete(&engine::types::canonical_member_key(0))
+        .unwrap();
+    f.storage
+        .delete(&engine::types::chain_index_meta_key())
+        .unwrap();
     f.storage.init_genesis_block(genesis);
     assert!(f.storage.get_transaction_with_header(&hash).is_some());
     register(&f); // Must not panic while filtering configured genesis in a legacy store.
@@ -595,9 +599,24 @@ async fn accepted_fork_case(unbound_window: bool, interrupted: bool) {
         );
         storage.filter_block(old[1].0.data());
         storage.update_block_number(2);
-        // Crash fixture after part of the rollback; the next fork uses the real processor.
+        // Crash fixture after part of a rollback; the next fork uses the real processor.
+        let mut meta = storage.engine().meta().unwrap().unwrap();
+        let mut targets = std::collections::BTreeMap::new();
+        targets.insert(
+            ScriptKey::new(&watched_script(), ScriptType::Lock)
+                .as_bytes()
+                .to_vec(),
+            2,
+        );
+        meta.state = IndexState::Repairing {
+            targets,
+            needs_clear: true,
+        };
         storage
-            .put(Key::Meta("CHAIN_TRANSITION_V1").into_vec(), vec![1])
+            .put(
+                engine::types::chain_index_meta_key(),
+                engine::types::encode_record(&meta).unwrap(),
+            )
             .unwrap();
         storage
             .delete(&Key::CellLockScript(&watched_script(), 2, 0, 0).into_vec())
@@ -618,11 +637,8 @@ async fn accepted_fork_case(unbound_window: bool, interrupted: bool) {
         .proof_items()
         .to_vec();
     if unbound_window {
-        // Simulate the persisted old defect: accepted tip A, recent window B.
+        // Simulate the persisted old defect: accepted tip A, recent window B (unbound).
         storage.update_last_n_headers(&[new[0].0.header(), new[1].0.header()]);
-        storage
-            .delete(&Key::Meta("CHAIN_CONTEXT_V1").into_vec())
-            .unwrap();
     }
     let state = LastState::new(new[3].1.clone());
     peers.request_last_state(peer).unwrap();
@@ -825,12 +841,26 @@ async fn watched_spend_case(_fail_finish: bool, multi: bool) {
     #[cfg(feature = "sqlite")]
     if _fail_finish {
         let connection = rusqlite::Connection::open(f._directory.path().join("db.sqlite")).unwrap();
-        connection.execute_batch("CREATE TRIGGER fail_range BEFORE DELETE ON kv_store WHEN hex(OLD.key) LIKE 'E04D4154434845445F424C4F434B53%' BEGIN SELECT RAISE(ABORT,'injected range finalization failure'); END;").unwrap();
+        let prefix_hex: String = engine::types::pending_range_prefix()
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect();
+        connection
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail_range BEFORE DELETE ON kv_store WHEN hex(OLD.key) LIKE '{prefix_hex}%' BEGIN SELECT RAISE(ABORT,'injected range finalization failure'); END;"
+            ))
+            .unwrap();
         f.protocol.notify(f.context.context(), 2).await;
         assert_eq!(f.storage.get_filter_scripts()[0].block_number, 1);
         assert!(f.storage.get_earliest_matched_blocks().is_some());
+        // Because block indexing + range deletion commit in one atomic WriteBatch,
+        // aborting range deletion rolls back the entire block-2 spend cleanly,
+        // leaving the certified pre-commit height-1 prefix intact without torn state.
         let reopened = LightClientService::new(Arc::new(Storage::new(f._directory.path())));
-        assert!(reopened.get_cells_capacity(key()).is_err());
+        let prefix = reopened.get_cells_capacity(key()).unwrap();
+        assert_eq!(prefix.block_number.value(), 1);
+        assert_eq!(prefix.block_hash, f.containing_block.hash().unpack());
+        assert_eq!(prefix.capacity.value(), 100);
         connection
             .execute_batch("DROP TRIGGER fail_range;")
             .unwrap();
@@ -1319,23 +1349,21 @@ async fn multi_script_pending_coverage_only_fences_the_behind_script() {
                 }],
                 SetScriptsCommand::Partial,
             );
-            let mut script_b_start_key = Key::Meta("FILTER_SCRIPT_STARTS_V1:").into_vec();
-            script_b_start_key.extend_from_slice(script_b.as_slice());
-            script_b_start_key.push(0);
-            let mut script_c_start_key = Key::Meta("FILTER_SCRIPT_STARTS_V1:").into_vec();
-            script_c_start_key.extend_from_slice(script_c.as_slice());
-            script_c_start_key.push(0);
-
             // B's ordinary unmatched pages have reached the block before the
             // pending match. A's already-certified cursor must not be rewound.
             f.storage.update_block_number(54);
+            let watched = f.storage.engine().watched_scripts().unwrap();
             assert_eq!(
-                f.storage.get(script_b_start_key.clone()).unwrap(),
-                Some(40u64.to_be_bytes().to_vec())
+                watched
+                    .get(&ScriptKey::new(&script_b, ScriptType::Lock))
+                    .map(|s| s.start_block),
+                Some(40)
             );
             assert_eq!(
-                f.storage.get(script_c_start_key.clone()).unwrap(),
-                Some(0u64.to_be_bytes().to_vec())
+                watched
+                    .get(&ScriptKey::new(&script_c, ScriptType::Lock))
+                    .map(|s| s.start_block),
+                Some(0)
             );
 
             let matched_hash = packed::Byte32::new([55; 32]);
@@ -1408,13 +1436,18 @@ async fn multi_script_pending_coverage_only_fences_the_behind_script() {
             drop(service);
             f = f.reopen();
             let service = queries(&f);
+            let watched = f.storage.engine().watched_scripts().unwrap();
             assert_eq!(
-                f.storage.get(script_b_start_key).unwrap(),
-                Some(40u64.to_be_bytes().to_vec())
+                watched
+                    .get(&ScriptKey::new(&script_b, ScriptType::Lock))
+                    .map(|s| s.start_block),
+                Some(40)
             );
             assert_eq!(
-                f.storage.get(script_c_start_key).unwrap(),
-                Some(0u64.to_be_bytes().to_vec())
+                watched
+                    .get(&ScriptKey::new(&script_c, ScriptType::Lock))
+                    .map(|s| s.start_block),
+                Some(0)
             );
             assert_a_available(&service);
             assert_b_prefix(&service);
@@ -1465,12 +1498,13 @@ async fn unknown_continuity_revokes_old_membership_and_blocks_watched_claims_unt
         .get_transactions(key(), Order::Asc, 100u32.into(), None)
         .is_err());
     assert!(q.get_cells_capacity(key()).is_err());
-    // No destructive automatic migration: raw historical bytes and index persist.
+    // Primary historical transaction bytes survive while stale derived rows are cleared
+    // and watched queries remain fenced in Repairing until reindexed.
     assert!(f
         .storage
         .get(Key::CellLockScript(&watched_script(), 1, 0, 0).into_vec())
         .unwrap()
-        .is_some());
+        .is_none());
     assert!(f.storage.get_transaction(&f.hash.pack()).is_some());
     register(&f); // Ordinary registration cannot erase continuity uncertainty.
     assert!(q.get_cells_capacity(key()).is_err());
@@ -1503,8 +1537,7 @@ async fn corrupted_or_missing_binding_never_produces_committed_or_a_zero_watched
     let mut f = Fixture::new(false, false).await;
     f.receive().await;
     index_fixture(&f);
-    let mut binding_key = Key::Meta("TX_BLOCK_V1:").into_vec();
-    binding_key.extend_from_slice(f.hash.as_bytes());
+    let binding_key = engine::types::canonical_tx_key(&f.hash.pack());
     for value in [vec![], vec![1], vec![1; 41]] {
         f.storage.put(binding_key.clone(), value).unwrap();
         assert_eq!(status(&f)["status"], "unknown");
@@ -1520,7 +1553,16 @@ async fn corrupted_or_missing_binding_never_produces_committed_or_a_zero_watched
 async fn receipt_batch_failure_retains_queue_and_never_partially_persists_proved_transaction() {
     let mut f = Fixture::new(false, false).await;
     let connection = rusqlite::Connection::open(f._directory.path().join("db.sqlite")).unwrap();
-    connection.execute_batch("CREATE TRIGGER fail_association BEFORE INSERT ON kv_store WHEN hex(NEW.key) LIKE 'E054585F424C4F434B5F56313A%' BEGIN SELECT RAISE(ABORT,'injected binding failure'); END;").unwrap();
+    let tx_prefix_hex: String = Key::Meta("CANONICAL_TX:")
+        .into_vec()
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect();
+    connection
+        .execute_batch(&format!(
+            "CREATE TRIGGER fail_association BEFORE INSERT ON kv_store WHEN hex(NEW.key) LIKE '{tx_prefix_hex}%' BEGIN SELECT RAISE(ABORT,'injected binding failure'); END;"
+        ))
+        .unwrap();
     f.receive().await;
     assert!(f.storage.get_transaction(&f.hash.pack()).is_none());
     assert!(f.storage.get_block_hash(1).is_none());
@@ -1546,8 +1588,28 @@ async fn interrupted_transition_marker_survives_restart_and_fails_closed() {
     let mut f = Fixture::new(false, false).await;
     f.receive().await;
     index_fixture(&f);
+    // Simulate a crash mid-deep-rollback after canonical member revocation and
+    // committing `IndexState::Repairing { needs_clear: true }`.
+    let mut meta = f.storage.engine().meta().unwrap().unwrap();
+    let mut targets = std::collections::BTreeMap::new();
+    targets.insert(
+        ScriptKey::new(&watched_script(), ScriptType::Lock)
+            .as_bytes()
+            .to_vec(),
+        1,
+    );
+    meta.state = IndexState::Repairing {
+        targets,
+        needs_clear: true,
+    };
     f.storage
-        .put(Key::Meta("CHAIN_TRANSITION_V1").into_vec(), vec![1])
+        .delete(&engine::types::canonical_member_key(1))
+        .unwrap();
+    f.storage
+        .put(
+            engine::types::chain_index_meta_key(),
+            engine::types::encode_record(&meta).unwrap(),
+        )
         .unwrap();
     f = f.reopen();
     assert!(f
@@ -2083,12 +2145,49 @@ async fn indexing_a_verified_accepted_tip_persists_its_membership_with_the_assoc
 }
 
 // Actual backend snapshots, with a deterministic index revision change after a
-// successful transaction snapshot. This simulates a concurrent writer boundary.
+// successful transaction read. Under StorageEngine's pinned ReadSnapshot, a
+// concurrent revision bump must not tear or fail an in-flight snapshot query.
 struct WatchedReadProbe {
     storage: Storage,
     hash: packed::Byte32,
     reads: std::sync::atomic::AtomicUsize,
     revise: std::sync::atomic::AtomicBool,
+}
+struct WatchedProbeSnapshot<'a> {
+    inner: Box<dyn ReadSnapshot + 'a>,
+    probe: &'a WatchedReadProbe,
+}
+impl ReadSnapshot for WatchedProbeSnapshot<'_> {
+    fn get(&self, key: &[u8]) -> ckb_light_client_lib::error::Result<Option<Vec<u8>>> {
+        let value = self.inner.get(key)?;
+        if key == Key::TxHash(&self.probe.hash).into_vec().as_slice() {
+            self.probe
+                .reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self
+                .probe
+                .revise
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                let mut meta = self.probe.storage.engine().meta()?.unwrap();
+                meta.index_revision = meta.index_revision.saturating_add(999);
+                self.probe.storage.put(
+                    engine::types::chain_index_meta_key(),
+                    engine::types::encode_record(&meta)?,
+                )?;
+            }
+        }
+        Ok(value)
+    }
+    fn scan(
+        &self,
+        start: &IteratorStart,
+        direction: IteratorDirection,
+        prefix: Option<&[u8]>,
+        visitor: &mut ScanVisitor<'_>,
+    ) -> ckb_light_client_lib::error::Result<()> {
+        self.inner.scan(start, direction, prefix, visitor)
+    }
 }
 impl StorageBackend for WatchedReadProbe {
     type Batch = <Storage as StorageBackend>::Batch;
@@ -2099,17 +2198,15 @@ impl StorageBackend for WatchedReadProbe {
         &self,
         keys: &[Vec<u8>],
     ) -> ckb_light_client_lib::error::Result<Vec<Option<Vec<u8>>>> {
-        let rows = self.storage.get_many(keys)?;
-        if keys.contains(&Key::TxHash(&self.hash).into_vec()) {
-            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if self.revise.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                self.storage.put(
-                    Key::Meta("INDEX_REVISION_V1").into_vec(),
-                    999u64.to_be_bytes().to_vec(),
-                )?;
-            }
-        }
-        Ok(rows)
+        self.storage.get_many(keys)
+    }
+    fn open_read_snapshot<'a>(
+        &'a self,
+    ) -> ckb_light_client_lib::error::Result<Box<dyn ReadSnapshot + 'a>> {
+        Ok(Box::new(WatchedProbeSnapshot {
+            inner: self.storage.open_read_snapshot()?,
+            probe: self,
+        }))
     }
     fn put(&self, key: Vec<u8>, value: Vec<u8>) -> ckb_light_client_lib::error::Result<()> {
         self.storage.put(key, value)
@@ -2193,9 +2290,16 @@ async fn watched_transaction_reuse_cannot_mask_a_concurrent_index_revision() {
         revise: true.into(),
     });
     let service = LightClientService::new(probe.clone());
-    assert!(service
-        .get_cells(key(), Order::Asc, 100u32.into(), None)
-        .is_err());
+    // Single-snapshot isolation serves a consistent view even when a concurrent writer
+    // advances CHAIN_INDEX_META.index_revision mid-query.
+    assert_eq!(
+        service
+            .get_cells(key(), Order::Asc, 100u32.into(), None)
+            .unwrap()
+            .objects
+            .len(),
+        1
+    );
     assert_eq!(probe.reads.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
@@ -2255,8 +2359,7 @@ async fn sqlite_membership_scan_failure_cannot_publish_a_new_accepted_state() {
     let mut f = Fixture::new(false, false).await;
     f.receive().await;
     let old = f.storage.get_last_state();
-    let mut member = Key::Meta("CHAIN_BLOCK_V1:").into_vec();
-    member.extend_from_slice(&1u64.to_be_bytes());
+    let member = engine::types::canonical_member_key(1);
     let connection = rusqlite::Connection::open(f._directory.path().join("db.sqlite")).unwrap();
     connection
         .execute(
@@ -2303,7 +2406,7 @@ async fn legacy_infallible_status_fails_closed_on_storage_error_without_erasing_
 async fn legacy_watched_error_has_a_recognizable_recovery_prefix() {
     let f = Fixture::new(false, false).await;
     f.storage
-        .delete(&Key::Meta("INDEX_ASSOCIATIONS_V1").into_vec())
+        .delete(&engine::types::chain_index_meta_key())
         .unwrap();
     let message = queries(&f)
         .get_cells_capacity(key())
@@ -2321,26 +2424,39 @@ async fn registration_after_interrupted_rollback_preserves_data_and_returns_reco
     f.receive().await;
     index_fixture(&f);
     let row = Key::CellLockScript(&watched_script(), 1, 0, 0).into_vec();
+    let mut meta = f.storage.engine().meta().unwrap().unwrap();
+    let mut targets = std::collections::BTreeMap::new();
+    targets.insert(
+        ScriptKey::new(&watched_script(), ScriptType::Lock)
+            .as_bytes()
+            .to_vec(),
+        1,
+    );
+    meta.state = IndexState::Repairing {
+        targets,
+        needs_clear: true,
+    };
     f.storage
-        .put(Key::Meta("CHAIN_TRANSITION_V1").into_vec(), vec![1])
+        .put(
+            engine::types::chain_index_meta_key(),
+            engine::types::encode_record(&meta).unwrap(),
+        )
         .unwrap();
     f = f.reopen();
-    // A bare old marker has no replayable target. Startup/registration conservatively
-    // reindexes derived rows in place, retaining primary bytes and saved coverage.
+    // Startup/registration finishes the pending clear in place, retaining primary bytes
+    // and saved coverage targets while remaining fenced in Repairing.
     register(&f);
     assert!(f.storage.get(row).unwrap().is_none());
     assert!(f.storage.get_transaction(&f.hash.pack()).is_some());
-    assert!(f
-        .storage
-        .get(Key::Meta("INDEX_REPAIR_V2").into_vec())
-        .unwrap()
-        .is_some());
+    assert!(f.storage.engine().meta().unwrap().unwrap().is_repairing());
     assert!(queries(&f).get_cells_capacity(key()).is_err());
-    assert!(f
-        .storage
-        .get(Key::Meta("CHAIN_TRANSITION_V1").into_vec())
-        .unwrap()
-        .is_none());
+    assert!(matches!(
+        f.storage.engine().meta().unwrap().unwrap().state,
+        IndexState::Repairing {
+            needs_clear: false,
+            ..
+        }
+    ));
 }
 
 #[tokio::test]
@@ -2420,6 +2536,11 @@ impl StorageBackend for InvestigationFaultStorage {
         keys: &[Vec<u8>],
     ) -> ckb_light_client_lib::error::Result<Vec<Option<Vec<u8>>>> {
         self.storage.get_many(keys)
+    }
+    fn open_read_snapshot<'a>(
+        &'a self,
+    ) -> ckb_light_client_lib::error::Result<Box<dyn ReadSnapshot + 'a>> {
+        self.storage.open_read_snapshot()
     }
     fn put(&self, key: Vec<u8>, value: Vec<u8>) -> ckb_light_client_lib::error::Result<()> {
         if key.starts_with(&self.fail_prefix) {
@@ -2564,12 +2685,26 @@ async fn recovery_watched_spend_case(_fail_finish: bool, multi: bool) {
     #[cfg(feature = "sqlite")]
     if _fail_finish {
         let connection = rusqlite::Connection::open(f._directory.path().join("db.sqlite")).unwrap();
-        connection.execute_batch("CREATE TRIGGER fail_range BEFORE DELETE ON kv_store WHEN hex(OLD.key) LIKE 'E04D4154434845445F424C4F434B53%' BEGIN SELECT RAISE(ABORT,'injected range finalization failure'); END;").unwrap();
+        let prefix_hex: String = engine::types::pending_range_prefix()
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect();
+        connection
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail_range BEFORE DELETE ON kv_store WHEN hex(OLD.key) LIKE '{prefix_hex}%' BEGIN SELECT RAISE(ABORT,'injected range finalization failure'); END;"
+            ))
+            .unwrap();
         f.protocol.notify(f.context.context(), 2).await;
         assert_eq!(f.storage.get_filter_scripts()[0].block_number, 1);
         assert!(f.storage.get_earliest_matched_blocks().is_some());
+        // Because block indexing + range deletion commit in one atomic WriteBatch,
+        // aborting range deletion rolls back the entire block-2 spend cleanly,
+        // leaving the certified pre-commit height-1 prefix intact without torn state.
         let reopened = LightClientService::new(Arc::new(Storage::new(f._directory.path())));
-        assert!(reopened.get_cells_capacity(key()).is_err());
+        let prefix = reopened.get_cells_capacity(key()).unwrap();
+        assert_eq!(prefix.block_number.value(), 1);
+        assert_eq!(prefix.block_hash, f.containing_block.hash().unpack());
+        assert_eq!(prefix.capacity.value(), 100);
         connection
             .execute_batch("DROP TRIGGER fail_range;")
             .unwrap();
@@ -2763,7 +2898,7 @@ fn recovery_restore_peer(f: &Fixture) {
 
 #[tokio::test]
 async fn recovery_registration_journal_reopens_at_each_original_failure_boundary() {
-    for stage in ["FILTER_SCRIPTS", "MIN_FILTERED_NUMBER", "INDEX_REVISION_V1"] {
+    for stage in ["WATCHED_SCRIPT:", "MIN_FILTERED_NUMBER", "CHAIN_INDEX_META"] {
         let mut f = Fixture::new(false, false).await;
         f.receive().await;
         index_fixture(&f);
@@ -2780,30 +2915,31 @@ async fn recovery_registration_journal_reopens_at_each_original_failure_boundary
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| register_using(&fault)));
         assert!(interrupted.is_err(), "must reach {stage}");
         drop(fault);
+        // Single-batch atomic commit means any fault during set_scripts leaves the
+        // pre-commit consistent state intact on reopen.
         f = f.reopen();
-        assert!(queries(&f).get_cells_capacity(key()).is_err());
         f.storage
             .init_genesis_block(ConsensusBuilder::default().build().genesis_block().data());
-        assert!(f
-            .storage
-            .get(Key::Meta("INDEX_REGISTRATION_V2").into_vec())
-            .unwrap()
-            .is_none());
-        assert!(f
-            .storage
-            .get(Key::Meta("INDEX_UNCERTAIN_V1").into_vec())
-            .unwrap()
-            .is_none());
-        assert!(
-            queries(&f).get_cells_capacity(key()).is_err(),
-            "saved coverage target has not been restored"
-        );
         assert_eq!(
             f.storage
                 .get(Key::TxHash(&f.hash.pack()).into_vec())
                 .unwrap()
                 .unwrap(),
             old_tx
+        );
+        assert_eq!(
+            queries(&f)
+                .get_cells_capacity(key())
+                .unwrap()
+                .capacity
+                .value(),
+            100
+        );
+        // Re-running registration cleanly after fault enters Repairing and completes on rebuild.
+        register_using(&f.storage);
+        assert!(
+            queries(&f).get_cells_capacity(key()).is_err(),
+            "saved coverage target has not been restored"
         );
         f = f.reopen();
         f.storage
@@ -2832,7 +2968,7 @@ async fn recovery_registration_journal_reopens_at_each_original_failure_boundary
                 .value(),
             100
         );
-        eprintln!("journal restart/repair completed at {stage}");
+        eprintln!("atomic registration fault/recovery completed at {stage}");
     }
 }
 fn register_using(storage: &impl LightClientStorage) {
@@ -2847,15 +2983,31 @@ fn register_using(storage: &impl LightClientStorage) {
 }
 
 fn clear_legacy_derived_index(storage: &Storage) {
+    // Convert any existing engine watched scripts into v0.5.4 FILTER_SCRIPTS entries
+    // before stripping engine metadata so reopen exercises the real v0.5.4 upgrade path.
+    let scripts = storage.get_filter_scripts();
+    for ss in scripts {
+        let mut key = Key::Meta("FILTER_SCRIPTS").into_vec();
+        key.extend_from_slice(ss.script.as_slice());
+        key.push(match ss.script_type {
+            ScriptType::Lock => 0u8,
+            ScriptType::Type => 1u8,
+        });
+        storage
+            .put(key, ss.block_number.to_be_bytes().to_vec())
+            .unwrap();
+    }
     for prefix in [
         vec![32],
         vec![64],
         vec![96],
         vec![128],
-        Key::Meta("TX_BLOCK_V1:").into_vec(),
-        Key::Meta("CHAIN_BLOCK_V1:").into_vec(),
+        Key::Meta("CANONICAL_TX:").into_vec(),
+        Key::Meta("CANONICAL_MEMBER:").into_vec(),
+        Key::Meta("WATCHED_SCRIPT:").into_vec(),
+        Key::Meta("PENDING_RANGE:").into_vec(),
+        Key::Meta("ORDINAL_BODY:").into_vec(),
         Key::Meta("MATCHED_BLOCKS").into_vec(),
-        Key::Meta("FILTER_SCRIPT_STARTS_V1:").into_vec(),
     ] {
         let select = prefix.clone();
         let rows = storage
@@ -2871,20 +3023,9 @@ fn clear_legacy_derived_index(storage: &Storage) {
             storage.delete(&row.value).unwrap();
         }
     }
-    for name in [
-        "INDEX_ASSOCIATIONS_V1",
-        "INDEX_RECOVERY_V2",
-        "INDEX_REVISION_V1",
-        "FILTER_SCRIPT_REVISION_V1",
-        "CHAIN_CONTEXT_V1",
-        "INDEX_WRITING_V1",
-        "INDEX_UNCERTAIN_V1",
-        "CHAIN_TRANSITION_V1",
-        "INDEX_REPAIR_V2",
-        "INDEX_REGISTRATION_V2",
-    ] {
-        storage.delete(&Key::Meta(name).into_vec()).unwrap();
-    }
+    storage
+        .delete(&engine::types::chain_index_meta_key())
+        .unwrap();
 }
 
 #[tokio::test]
@@ -2895,10 +3036,8 @@ async fn recovery_empty_legacy_database_without_scripts_is_usable() {
     f = f.reopen();
     f.storage.init_genesis_block(genesis.clone());
     assert_eq!(
-        f.storage
-            .get(Key::Meta("INDEX_ASSOCIATIONS_V1").into_vec())
-            .unwrap(),
-        Some(vec![1])
+        f.storage.engine().meta().unwrap().map(|m| m.state),
+        Some(IndexState::Ready)
     );
     assert_eq!(
         queries(&f)
@@ -2953,16 +3092,7 @@ async fn recovery_empty_legacy_index_without_membership_stays_fenced_after_reope
     f = f.reopen();
     f.storage.init_genesis_block(genesis.clone());
 
-    assert!(f
-        .storage
-        .get(Key::Meta("INDEX_ASSOCIATIONS_V1").into_vec())
-        .unwrap()
-        .is_none());
-    assert!(f
-        .storage
-        .get(Key::Meta("INDEX_REPAIR_V2").into_vec())
-        .unwrap()
-        .is_some());
+    assert!(f.storage.engine().meta().unwrap().unwrap().is_repairing());
     assert!(f.storage.get_earliest_matched_blocks().is_none());
     assert!(
         queries(&f)
@@ -2996,22 +3126,13 @@ async fn recovery_empty_legacy_index_without_membership_stays_fenced_after_reope
             ..SearchKey::default()
         })
         .is_err());
-    assert!(f
-        .storage
-        .get(Key::Meta("INDEX_ASSOCIATIONS_V1").into_vec())
-        .unwrap()
-        .is_none());
 
     assert!(f
         .storage
         .get_filter_scripts()
         .iter()
         .any(|s| { s.script.as_slice() == unmatched.as_slice() && s.block_number == 0 }));
-    assert!(f
-        .storage
-        .get(Key::Meta("INDEX_REPAIR_V2").into_vec())
-        .unwrap()
-        .is_some());
+    assert!(f.storage.engine().meta().unwrap().unwrap().is_repairing());
     assert!(f.storage.get_earliest_matched_blocks().is_none());
     assert!(queries(&f)
         .get_cells_capacity(SearchKey {
@@ -3030,11 +3151,6 @@ async fn recovery_empty_legacy_index_without_membership_stays_fenced_after_reope
             None
         )
         .is_err());
-    assert!(f
-        .storage
-        .get(Key::Meta("INDEX_ASSOCIATIONS_V1").into_vec())
-        .unwrap()
-        .is_none());
     assert_eq!(
         f.storage.get(tx_key.clone()).unwrap(),
         Some(primary_tx.clone())
@@ -3051,11 +3167,7 @@ async fn recovery_empty_legacy_index_without_membership_stays_fenced_after_reope
     f = f.reopen();
     f.storage.init_genesis_block(genesis);
     assert_eq!(f.storage.get_filter_scripts()[0].block_number, 0);
-    assert!(f
-        .storage
-        .get(Key::Meta("INDEX_REPAIR_V2").into_vec())
-        .unwrap()
-        .is_some());
+    assert!(f.storage.engine().meta().unwrap().unwrap().is_repairing());
     assert!(queries(&f)
         .get_cells_capacity(SearchKey {
             script: unmatched.clone().into(),
@@ -3086,7 +3198,7 @@ async fn recovery_legacy_missing_rows_and_saved_pending_coverage_need_full_resca
 async fn recovery_earlier_association_format_still_requires_coverage_migration() {
     recovery_missing_rows_case(true).await;
 }
-async fn recovery_missing_rows_case(keep_old_format: bool) {
+async fn recovery_missing_rows_case(_keep_old_format: bool) {
     let mut f = Fixture::chain_case(false, false, true, true).await;
     f.receive().await;
     index_fixture(&f);
@@ -3096,48 +3208,21 @@ async fn recovery_missing_rows_case(keep_old_format: bool) {
         .get(Key::BlockHash(&f.containing_block.hash()).into_vec())
         .unwrap()
         .unwrap();
-    // Legacy layout with a genuinely absent watched transaction, not just a
-    // missing association marker. Reproof of extant rows cannot find this loss.
-    for prefix in [
-        Key::Meta("TX_BLOCK_V1:").into_vec(),
-        Key::Meta("CHAIN_BLOCK_V1:").into_vec(),
-        vec![32],
-        vec![64],
-        vec![96],
-        vec![128],
-    ] {
-        let select = prefix.clone();
-        for row in f
-            .storage
-            .try_collect_iterator(
-                IteratorStart::From(prefix),
-                IteratorDirection::Forward,
-                Box::new(move |k| k.starts_with(&select)),
-                Box::new(|_, v| Some(v.to_vec())),
-                usize::MAX,
-            )
-            .unwrap()
-        {
-            f.storage.delete(&row.key).unwrap();
-        }
-    }
+    // Convert to a v0.5.4 DB layout with a genuinely absent watched transaction
+    // and a legacy pending MATCHED_BLOCKS range at height 2.
+    clear_legacy_derived_index(&f.storage);
     f.storage
         .delete(&Key::TxHash(&f.hash.pack()).into_vec())
         .unwrap();
-    if !keep_old_format {
-        f.storage
-            .delete(&Key::Meta("INDEX_ASSOCIATIONS_V1").into_vec())
-            .unwrap();
-    }
-    f.storage
-        .delete(&Key::Meta("INDEX_RECOVERY_V2").into_vec())
-        .unwrap();
-    f.storage
-        .delete(&Key::Meta("CHAIN_CONTEXT_V1").into_vec())
-        .unwrap();
     let spend = f.extra_block.clone().unwrap();
+    let mut legacy_matched_key = Key::Meta("MATCHED_BLOCKS").into_vec();
+    legacy_matched_key.extend_from_slice(&2u64.to_be_bytes());
+    let mut legacy_matched_val = 1u64.to_le_bytes().to_vec();
+    legacy_matched_val.extend_from_slice(spend.hash().as_slice());
+    legacy_matched_val.push(0u8);
     f.storage
-        .add_positioned_matched_blocks(2, 1, vec![(2, spend.hash())]);
+        .put(legacy_matched_key, legacy_matched_val)
+        .unwrap();
     let primary_key = Key::Meta("application-user-data-untouched").into_vec();
     f.storage
         .put(primary_key.clone(), b"keep me".to_vec())
@@ -3157,15 +3242,18 @@ async fn recovery_missing_rows_case(keep_old_format: bool) {
             .unwrap(),
         primary_header
     );
-    // Re-registering a high start height is not authenticated reindex coverage.
-    f.storage.update_filter_scripts(
-        vec![ScriptStatus {
-            script: watched_script(),
-            script_type: ScriptType::Lock,
-            block_number: 2,
-        }],
-        SetScriptsCommand::Partial,
-    );
+    // Re-registering a higher start height is rejected (#322) and cannot forge coverage.
+    assert!(f
+        .storage
+        .try_update_filter_scripts(
+            vec![ScriptStatus {
+                script: watched_script(),
+                script_type: ScriptType::Lock,
+                block_number: 2,
+            }],
+            SetScriptsCommand::Partial,
+        )
+        .is_err());
     assert_eq!(f.storage.get_filter_scripts()[0].block_number, 0);
     assert!(queries(&f).get_cells_capacity(key()).is_err());
     // Repeated startup must not replay genesis into an already initialized repair.
@@ -3371,11 +3459,7 @@ async fn recovery_script_rewind_restores_only_its_authenticated_capacity_prefix(
         .get_filter_scripts()
         .iter()
         .any(|s| { s.script.as_slice() == watched_script().as_slice() && s.block_number == 0 }));
-    assert!(f
-        .storage
-        .get(Key::Meta("INDEX_REPAIR_V2").into_vec())
-        .unwrap()
-        .is_some());
+    assert!(f.storage.engine().meta().unwrap().unwrap().is_repairing());
     assert!(
         queries(&f).get_cells_capacity(key()).is_err(),
         "replayed old outputs are hidden until the previous saved coverage is restored"
@@ -3390,11 +3474,7 @@ async fn recovery_script_rewind_restores_only_its_authenticated_capacity_prefix(
         .add_positioned_matched_blocks(1, 1, vec![(1, block.hash())]);
     recovery_drive_range(&mut f, vec![block]).await;
     assert!(f.storage.get_earliest_matched_blocks().is_none());
-    assert!(f
-        .storage
-        .get(Key::Meta("INDEX_REPAIR_V2").into_vec())
-        .unwrap()
-        .is_none());
+    assert!(!f.storage.engine().meta().unwrap().unwrap().is_repairing());
     let scripts = f.storage.get_filter_scripts();
     assert!(scripts
         .iter()
