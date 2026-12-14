@@ -256,31 +256,41 @@ impl ReadSnapshot for SqliteReadSnapshot<'_> {
         prefix: Option<&[u8]>,
         visitor: &mut ScanVisitor<'_>,
     ) -> Result<()> {
-        let (order, comparison) = match (direction, start.should_skip_first()) {
-            (IteratorDirection::Forward, false) => ("ASC", ">="),
-            (IteratorDirection::Forward, true) => ("ASC", ">"),
-            (IteratorDirection::Reverse, false) => ("DESC", "<="),
-            (IteratorDirection::Reverse, true) => ("DESC", "<"),
-        };
         let bound = match (direction, prefix) {
-            (IteratorDirection::Forward, Some(prefix)) => {
-                prefix_upper_bound(prefix).map(|upper| ("<", upper))
-            }
+            (IteratorDirection::Forward, Some(prefix)) => prefix_upper_bound(prefix),
             (IteratorDirection::Reverse, Some(prefix)) if !prefix.is_empty() => {
-                Some((">=", prefix.to_vec()))
+                Some(prefix.to_vec())
             }
             _ => None,
         };
-        let mut statement = if let Some((bound_op, _)) = &bound {
-            self.conn().prepare(&format!(
-                "SELECT key, value FROM kv_store WHERE key {comparison} ? AND key {bound_op} ? ORDER BY key {order}"
-            ))?
-        } else {
-            self.conn().prepare(&format!(
-                "SELECT key, value FROM kv_store WHERE key {comparison} ? ORDER BY key {order}"
-            ))?
+        let sql = match (direction, start.should_skip_first(), bound.is_some()) {
+            (IteratorDirection::Forward, false, true) => {
+                "SELECT key, value FROM kv_store WHERE key >= ? AND key < ? ORDER BY key ASC"
+            }
+            (IteratorDirection::Forward, true, true) => {
+                "SELECT key, value FROM kv_store WHERE key > ? AND key < ? ORDER BY key ASC"
+            }
+            (IteratorDirection::Reverse, false, true) => {
+                "SELECT key, value FROM kv_store WHERE key <= ? AND key >= ? ORDER BY key DESC"
+            }
+            (IteratorDirection::Reverse, true, true) => {
+                "SELECT key, value FROM kv_store WHERE key < ? AND key >= ? ORDER BY key DESC"
+            }
+            (IteratorDirection::Forward, false, false) => {
+                "SELECT key, value FROM kv_store WHERE key >= ? ORDER BY key ASC"
+            }
+            (IteratorDirection::Forward, true, false) => {
+                "SELECT key, value FROM kv_store WHERE key > ? ORDER BY key ASC"
+            }
+            (IteratorDirection::Reverse, false, false) => {
+                "SELECT key, value FROM kv_store WHERE key <= ? ORDER BY key DESC"
+            }
+            (IteratorDirection::Reverse, true, false) => {
+                "SELECT key, value FROM kv_store WHERE key < ? ORDER BY key DESC"
+            }
         };
-        let mut rows = if let Some((_, bound_key)) = &bound {
+        let mut statement = self.conn().prepare_cached(sql)?;
+        let mut rows = if let Some(bound_key) = &bound {
             statement.query(rusqlite::params![start.key(), bound_key.as_slice()])?
         } else {
             statement.query(rusqlite::params![start.key()])?
@@ -354,8 +364,9 @@ impl StorageBackend for Storage {
                 .optional()
                 .map(|_| ())
         }) {
-            let _ = conn.execute_batch("ROLLBACK");
-            self.return_read_connection(conn);
+            if conn.execute_batch("ROLLBACK").is_ok() {
+                self.return_read_connection(conn);
+            }
             return Err(err.into());
         }
         Ok(Box::new(SqliteReadSnapshot {

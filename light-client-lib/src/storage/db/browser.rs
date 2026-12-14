@@ -151,6 +151,9 @@ impl CommunicationChannel {
         &self,
         cmd: CommandRequestWithTakeWhileAndFilterMap,
     ) -> anyhow::Result<DbCommandResponse> {
+        if SNAPSHOT_ACTIVE.load(Ordering::SeqCst) {
+            bail!("cannot dispatch non-snapshot database command while a read snapshot is active");
+        }
         let (new_cmd, take_while, filter_map): (
             DbCommandRequest,
             Option<TakeWhileFn>,

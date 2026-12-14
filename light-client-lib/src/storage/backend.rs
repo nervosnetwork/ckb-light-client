@@ -30,8 +30,17 @@ pub type ScanVisitor<'a> = dyn FnMut(&[u8], &[u8]) -> Result<ScanControl> + 'a;
 ///
 /// Every [`Self::get`], [`Self::get_many`], and [`Self::scan`] invoked through the
 /// same `ReadSnapshot` observes the exact same database snapshot pinned when
-/// [`StorageBackend::open_read_snapshot`] returned, without holding write locks.
-/// Visitors passed to [`Self::scan`] may issue point reads against the same snapshot.
+/// [`StorageBackend::open_read_snapshot`] returned. Visitors passed to
+/// [`Self::scan`] may issue point reads against the same snapshot.
+///
+/// # Lease Semantics
+///
+/// Treat a `ReadSnapshot` as a strictly short-lived, synchronous read lease:
+/// never hold it across `.await` points or network I/O, and do not invoke
+/// non-snapshot [`StorageBackend`] methods while a snapshot is active on the
+/// same handle. Native backends (RocksDB, SQLite WAL) run snapshots concurrently
+/// with writers without holding write locks, while browser IndexedDB holds a
+/// synchronous `db-worker` lease until the snapshot is dropped.
 pub trait ReadSnapshot {
     /// Read a single key from this snapshot.
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>>;
@@ -157,8 +166,9 @@ pub trait StorageBackend: Send + Sync {
     /// Open a point-in-time read-only snapshot over this backend.
     ///
     /// Every read and scan performed through the returned snapshot observes the
-    /// same consistent database state pinned at open time without holding write
-    /// locks. Backends that do not support snapshots return an error.
+    /// same consistent database state pinned at open time. Callers should keep
+    /// snapshots short-lived and synchronous (see [`ReadSnapshot`] lease
+    /// semantics). Backends that do not support snapshots return an error.
     fn open_read_snapshot(&self) -> Result<Box<dyn ReadSnapshot + '_>> {
         Err(crate::error::Error::runtime(
             "read snapshots are unsupported",
