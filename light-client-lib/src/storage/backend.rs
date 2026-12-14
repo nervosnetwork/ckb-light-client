@@ -3,6 +3,8 @@
 // This trait abstracts the basic storage operations, allowing business logic to be
 // shared across RocksDB, SQLite, and IndexedDB backends.
 
+use std::sync::Mutex;
+
 use crate::error::Result;
 
 use super::{IteratorDirection, IteratorStart, KVPair};
@@ -13,6 +15,64 @@ pub type TakeWhileFn = Box<dyn Fn(&[u8]) -> bool + Send + 'static>;
 /// Type alias for the filter_map function used in iterator operations
 /// Unified to (key, value) signature for consistency across all backends
 pub type FilterMapFn = Box<dyn Fn(&[u8], &[u8]) -> Option<Vec<u8>> + Send + 'static>;
+
+/// Control signal returned by a streaming scan visitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanControl {
+    /// Continue scanning subsequent rows.
+    Continue,
+    /// Stop scanning immediately without error.
+    Break,
+}
+
+/// Visitor callback invoked for each row during [`ReadSnapshot::scan`].
+pub type ScanVisitor<'a> = dyn FnMut(&[u8], &[u8]) -> Result<ScanControl> + 'a;
+
+/// Point-in-time, read-only view over a storage backend.
+///
+/// Every [`Self::get`], [`Self::get_many`], and [`Self::scan`] invoked through the
+/// same `ReadSnapshot` observes the exact same database snapshot pinned when
+/// [`StorageBackend::open_read_snapshot`] returned. Visitors passed to
+/// [`Self::scan`] may issue point reads against the same snapshot.
+///
+/// # Lease Semantics
+///
+/// Treat a `ReadSnapshot` as a strictly short-lived, synchronous read lease:
+/// never hold it across `.await` points or network I/O, and do not invoke
+/// non-snapshot [`StorageBackend`] methods while a snapshot is active on the
+/// same handle. Native backends (RocksDB, SQLite WAL) run snapshots concurrently
+/// with writers without holding write locks, while browser IndexedDB holds a
+/// synchronous `db-worker` lease until the snapshot is dropped.
+pub trait ReadSnapshot {
+    /// Read a single key from this snapshot.
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>>;
+
+    /// Read multiple keys from this snapshot, preserving input order, duplicates,
+    /// and missing entries.
+    fn get_many(&self, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
+        keys.iter().map(|key| self.get(key)).collect()
+    }
+
+    /// Stream key-value pairs in `direction` starting at `start`.
+    ///
+    /// - `start`: [`IteratorStart::From`] is inclusive; [`IteratorStart::After`]
+    ///   excludes only the supplied key itself, even if it is absent.
+    /// - `prefix`: when `Some(prefix)`, scanning stops immediately upon encountering
+    ///   a key that does not start with `prefix`.
+    /// - `visitor`: invoked for each matching row with `(key, value)`. Returning
+    ///   `Ok(ScanControl::Break)` stops scanning immediately and returns `Ok(())`;
+    ///   returning `Err(err)` aborts immediately and propagates `err`.
+    ///
+    /// Visitors may call [`Self::get`] or [`Self::get_many`] on this same snapshot,
+    /// and must not open a nested [`StorageBackend::open_read_snapshot`].
+    fn scan(
+        &self,
+        start: &IteratorStart,
+        direction: IteratorDirection,
+        prefix: Option<&[u8]>,
+        visitor: &mut ScanVisitor<'_>,
+    ) -> Result<()>;
+}
 
 /// Trait for batch write operations
 ///
@@ -105,6 +165,24 @@ pub trait StorageBackend: Send + Sync {
         ))
     }
 
+    /// Open a point-in-time read-only snapshot over this backend.
+    ///
+    /// Every read and scan performed through the returned snapshot observes the
+    /// same consistent database state pinned at open time. Callers should keep
+    /// snapshots short-lived and synchronous (see [`ReadSnapshot`] lease
+    /// semantics). Backends that do not support snapshots return an error.
+    fn open_read_snapshot(&self) -> Result<Box<dyn ReadSnapshot + '_>> {
+        Err(crate::error::Error::runtime(
+            "read snapshots are unsupported",
+        ))
+    }
+
+    /// Optional shared write mutex used by [`super::engine::StorageEngine`] to
+    /// serialize mutating transitions across clones of the same backend handle.
+    fn engine_write_lock(&self) -> Option<&Mutex<()>> {
+        None
+    }
+
     /// Put key-value pair
     fn put(&self, key: Vec<u8>, value: Vec<u8>) -> Result<()>;
 
@@ -188,4 +266,66 @@ pub trait StorageBackend: Send + Sync {
         filter_map_fn: FilterMapFn,
         limit: usize,
     ) -> Vec<KVPair>;
+}
+
+impl<S: StorageBackend + ?Sized> StorageBackend for &S {
+    type Batch = S::Batch;
+
+    fn get(&self, key: Vec<u8>) -> Result<Option<Vec<u8>>> {
+        (**self).get(key)
+    }
+
+    fn get_many(&self, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
+        (**self).get_many(keys)
+    }
+
+    fn open_read_snapshot(&self) -> Result<Box<dyn ReadSnapshot + '_>> {
+        (**self).open_read_snapshot()
+    }
+
+    fn engine_write_lock(&self) -> Option<&Mutex<()>> {
+        (**self).engine_write_lock()
+    }
+
+    fn put(&self, key: Vec<u8>, value: Vec<u8>) -> Result<()> {
+        (**self).put(key, value)
+    }
+
+    fn delete(&self, key: &[u8]) -> Result<()> {
+        (**self).delete(key)
+    }
+
+    fn batch(&self) -> Self::Batch {
+        (**self).batch()
+    }
+
+    fn try_collect_prefix_page(&self, prefix: Vec<u8>, limit: usize) -> Result<Vec<KVPair>> {
+        (**self).try_collect_prefix_page(prefix, limit)
+    }
+
+    fn delete_prefix(&self, prefix: &[u8]) -> Result<()> {
+        (**self).delete_prefix(prefix)
+    }
+
+    fn try_collect_iterator(
+        &self,
+        start: IteratorStart,
+        direction: IteratorDirection,
+        take_while_fn: TakeWhileFn,
+        filter_map_fn: FilterMapFn,
+        limit: usize,
+    ) -> Result<Vec<KVPair>> {
+        (**self).try_collect_iterator(start, direction, take_while_fn, filter_map_fn, limit)
+    }
+
+    fn collect_iterator(
+        &self,
+        start: IteratorStart,
+        direction: IteratorDirection,
+        take_while_fn: TakeWhileFn,
+        filter_map_fn: FilterMapFn,
+        limit: usize,
+    ) -> Vec<KVPair> {
+        (**self).collect_iterator(start, direction, take_while_fn, filter_map_fn, limit)
+    }
 }
