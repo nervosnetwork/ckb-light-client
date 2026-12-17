@@ -2,6 +2,10 @@ use std::{
     collections::{HashMap, HashSet},
     fmt, mem,
     num::NonZeroU32,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 use ckb_network::PeerIndex;
@@ -12,20 +16,23 @@ use ckb_types::{
     packed::Byte32,
     prelude::*,
     utilities::merkle_mountain_range::VerifiableHeader,
-    H256, U256,
+    H256,
 };
 use dashmap::DashMap;
 use governor::{clock::DefaultClock, state::keyed::DefaultKeyedStateStore, Quota, RateLimiter};
 
-use super::prelude::*;
 use crate::{
+    mutex_lock,
     protocols::{Status, StatusCode, BAD_MESSAGE_ALLOWED_EACH_HOUR, MESSAGE_TIMEOUT},
+    read_lock,
     types::{Mutex, RwLock},
+    write_lock,
 };
 
 pub type BadMessageRateLimiter<T> = RateLimiter<T, DefaultKeyedStateStore<T>, DefaultClock>;
 
 pub struct Peers {
+    pending_continuity: DashMap<PeerIndex, (Byte32, ProveState)>,
     inner: DashMap<PeerIndex, Peer>,
     // The headers are fetching, the value is:
     fetching_headers: DashMap<Byte32, FetchInfo>,
@@ -65,7 +72,11 @@ pub struct Peer {
     state: PeerState,
     blocks_proof_request: Option<BlocksProofRequest>,
     blocks_request: Option<BlocksRequest>,
+    // A proof hint reported this anchor absent from this peer's chain. Keep
+    // requests off it until the accepted tip changes; do not retry in a loop.
+    unavailable_proof_anchor: Option<Byte32>,
     txs_proof_request: Option<TransactionsProofRequest>,
+    matched_misses: HashMap<H256, (Byte32, u64)>,
     check_points: CheckPoints,
     latest_block_filter_hashes: LatestBlockFilterHashes,
 }
@@ -110,8 +121,10 @@ pub struct LastState {
  * @endum
  * ```
  */
-#[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Default)]
 pub enum PeerState {
+    #[default]
     Initialized,
     RequestFirstLastState {
         when_sent: u64,
@@ -147,10 +160,59 @@ pub struct ProveRequest {
     content: packed::GetLastStateProof,
     skip_check_tau: bool,
     long_fork_detected: bool,
+    recovery_accepted_tip: Option<Byte32>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct AuthenticatedRollbackBoundary {
+    accepted_tip: Byte32,
+    candidate_tip: Byte32,
+    number: BlockNumber,
+    hash: Byte32,
+}
+
+impl AuthenticatedRollbackBoundary {
+    pub(crate) fn new(
+        accepted_tip: Byte32,
+        candidate_tip: Byte32,
+        number: BlockNumber,
+        hash: Byte32,
+    ) -> Self {
+        Self {
+            accepted_tip,
+            candidate_tip,
+            number,
+            hash,
+        }
+    }
+
+    pub(crate) fn matches(&self, accepted_tip: &Byte32, candidate_tip: &Byte32) -> bool {
+        &self.accepted_tip == accepted_tip && &self.candidate_tip == candidate_tip
+    }
+
+    pub(crate) fn number(&self) -> BlockNumber {
+        self.number
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct VerifiedReplacementWork {
+    pub(crate) accepted_tip: Byte32,
+    pub(crate) candidate_tip: Byte32,
+    request_content: packed::GetLastStateProof,
+    pub(crate) rollback_boundary: Option<AuthenticatedRollbackBoundary>,
 }
 
 #[derive(Clone)]
 pub struct ProveState {
+    pub(crate) proved_headers: Vec<HeaderView>,
+    pub(crate) needs_genesis_bridge: bool,
+    pub(crate) continuity_retries: u8,
+    pub(crate) recovery_sampling_requests: u8,
+    pub(crate) recovery_accepted_tip: Option<Byte32>,
+    pub(crate) work_anchor: Option<(BlockNumber, Byte32)>,
+    pub(crate) verified_replacement_work: Option<VerifiedReplacementWork>,
+    pub(crate) authenticated_rollback_boundary: Option<AuthenticatedRollbackBoundary>,
     last_state: LastState,
     reorg_last_headers: Vec<HeaderView>,
     last_headers: Vec<HeaderView>,
@@ -158,9 +220,12 @@ pub struct ProveState {
 
 #[derive(Clone)]
 pub(crate) struct BlocksProofRequest {
+    owner: Arc<()>,
+    pub(crate) uncorrelated_hint: Arc<AtomicBool>,
     content: packed::GetBlocksProof,
     when_sent: u64,
     should_get_blocks: bool,
+    range_ownership: Option<(u64, u64, u64)>,
 }
 
 #[derive(Clone)]
@@ -172,6 +237,8 @@ pub(crate) struct BlocksRequest {
 
 #[derive(Clone)]
 pub(crate) struct TransactionsProofRequest {
+    owner: Arc<()>,
+    pub(crate) uncorrelated_hint: Arc<AtomicBool>,
     content: packed::GetTransactionsProof,
     when_sent: u64,
 }
@@ -251,14 +318,6 @@ impl LastState {
         }
     }
 
-    pub(crate) fn total_difficulty(&self) -> U256 {
-        self.as_ref().total_difficulty()
-    }
-
-    pub(crate) fn header(&self) -> &HeaderView {
-        self.as_ref().header()
-    }
-
     pub(crate) fn update_ts(&self) -> u64 {
         self.update_ts
     }
@@ -278,14 +337,20 @@ impl fmt::Display for ProveRequest {
         if f.alternate() {
             write!(
                 f,
-                "LastState {{ last_state: {:#}, tau: {}, fork: {} }}",
-                self.last_state, tau_status, self.long_fork_detected,
+                "LastState {{ last_state: {:#}, tau: {}, fork: {}, recovery: {} }}",
+                self.last_state,
+                tau_status,
+                self.long_fork_detected,
+                self.recovery_accepted_tip.is_some(),
             )
         } else {
             write!(
                 f,
-                "{} (tau: {}, fork: {})",
-                self.last_state, tau_status, self.long_fork_detected,
+                "{} (tau: {}, fork: {}, recovery: {})",
+                self.last_state,
+                tau_status,
+                self.long_fork_detected,
+                self.recovery_accepted_tip.is_some(),
             )
         }
     }
@@ -298,6 +363,7 @@ impl ProveRequest {
             content,
             skip_check_tau: false,
             long_fork_detected: false,
+            recovery_accepted_tip: None,
         }
     }
 
@@ -321,12 +387,51 @@ impl ProveRequest {
         self.skip_check_tau = true;
     }
 
-    pub(crate) fn if_long_fork_detected(&self) -> bool {
-        self.long_fork_detected
-    }
-
+    #[cfg(test)]
     pub(crate) fn long_fork_detected(&mut self) {
         self.long_fork_detected = true;
+    }
+
+    pub(crate) fn replacement_work_recovery(&mut self, accepted_tip: Byte32) {
+        self.long_fork_detected = true;
+        self.recovery_accepted_tip = Some(accepted_tip);
+    }
+
+    pub(crate) fn recovery_accepted_tip(&self) -> Option<&Byte32> {
+        self.recovery_accepted_tip.as_ref()
+    }
+}
+
+impl VerifiedReplacementWork {
+    pub(crate) fn new(
+        accepted_tip: Byte32,
+        candidate_tip: Byte32,
+        request_content: packed::GetLastStateProof,
+        rollback_boundary: Option<AuthenticatedRollbackBoundary>,
+    ) -> Self {
+        Self {
+            accepted_tip,
+            candidate_tip,
+            request_content,
+            rollback_boundary,
+        }
+    }
+
+    pub(crate) fn matches_request(
+        &self,
+        accepted_tip: &Byte32,
+        candidate_tip: &Byte32,
+        request: &ProveRequest,
+    ) -> bool {
+        &self.accepted_tip == accepted_tip
+            && &self.candidate_tip == candidate_tip
+            && self
+                .rollback_boundary
+                .as_ref()
+                .is_none_or(|boundary| boundary.matches(accepted_tip, candidate_tip))
+            && request.recovery_accepted_tip() == Some(accepted_tip)
+            && request.get_last_header().header().hash() == *candidate_tip
+            && self.request_content.as_slice() == request.get_content().as_slice()
     }
 }
 
@@ -369,34 +474,25 @@ impl ProveState {
         reorg_last_headers: Vec<HeaderView>,
         last_headers: Vec<HeaderView>,
     ) -> Self {
-        let ProveRequest { last_state, .. } = request;
+        let ProveRequest {
+            last_state,
+            long_fork_detected,
+            recovery_accepted_tip,
+            ..
+        } = request;
         Self {
             last_state,
             reorg_last_headers,
             last_headers,
+            proved_headers: Vec::new(),
+            needs_genesis_bridge: long_fork_detected || recovery_accepted_tip.is_some(),
+            continuity_retries: 0,
+            recovery_sampling_requests: 0,
+            recovery_accepted_tip,
+            work_anchor: None,
+            verified_replacement_work: None,
+            authenticated_rollback_boundary: None,
         }
-    }
-
-    pub(crate) fn new_child(&self, child_last_state: LastState, last_n_blocks: usize) -> Self {
-        let parent_header = self.get_last_header().header();
-        let mut last_headers = self.last_headers.clone();
-        let reorg_last_headers = self.reorg_last_headers.clone();
-        // To avoid unlimited memory growth.
-        if last_headers.len() >= last_n_blocks {
-            last_headers.remove(0);
-        }
-        last_headers.push(parent_header.clone());
-        Self {
-            last_state: child_last_state,
-            reorg_last_headers,
-            last_headers,
-        }
-    }
-
-    pub(crate) fn is_parent_of(&self, child_last_state: &LastState) -> bool {
-        self.get_last_header()
-            .header()
-            .is_parent_of(child_last_state.header())
     }
 
     pub fn get_last_header(&self) -> &VerifiableHeader {
@@ -411,6 +507,10 @@ impl ProveState {
         &self.reorg_last_headers[..]
     }
 
+    pub(crate) fn set_reorg_last_headers(&mut self, headers: Vec<HeaderView>) {
+        self.reorg_last_headers = headers;
+    }
+
     pub(crate) fn get_last_headers(&self) -> &[HeaderView] {
         &self.last_headers[..]
     }
@@ -421,11 +521,15 @@ impl BlocksProofRequest {
         content: packed::GetBlocksProof,
         when_sent: u64,
         should_get_blocks: bool,
+        range_ownership: Option<(u64, u64, u64)>,
     ) -> Self {
         Self {
             content,
             when_sent,
             should_get_blocks,
+            range_ownership,
+            owner: Arc::new(()),
+            uncorrelated_hint: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -441,25 +545,51 @@ impl BlocksProofRequest {
             .collect()
     }
 
+    pub(crate) fn owns_saved_range(
+        &self,
+        range: &crate::storage::MatchedBlocks,
+        revision: u64,
+    ) -> bool {
+        self.range_ownership
+            .is_none_or(|(start, count, saved_revision)| {
+                start == range.start_number
+                    && count == range.blocks_count
+                    && saved_revision == revision
+                    && self.block_hashes().iter().all(|hash| {
+                        range
+                            .blocks
+                            .iter()
+                            .any(|block| Unpack::<H256>::unpack(&block.hash) == *hash)
+                    })
+            })
+    }
+
+    pub(crate) fn has_saved_range_binding(&self) -> bool {
+        self.range_ownership.is_some()
+    }
+
     pub(crate) fn check_block_hashes(
         &self,
         received_block_hashes: &[Byte32],
         missing_block_hashes: &[Byte32],
     ) -> bool {
-        if self.content.block_hashes().len()
-            == received_block_hashes.len() + missing_block_hashes.len()
-        {
-            let block_hashes = received_block_hashes
-                .iter()
-                .chain(missing_block_hashes)
-                .collect::<HashSet<_>>();
-            self.content
-                .block_hashes()
-                .into_iter()
-                .all(|hash| block_hashes.contains(&hash))
-        } else {
-            false
+        let requested_hashes = self.content.block_hashes().into_iter().collect::<Vec<_>>();
+        let Some(response_len) = received_block_hashes
+            .len()
+            .checked_add(missing_block_hashes.len())
+        else {
+            return false;
+        };
+        if requested_hashes.len() != response_len {
+            return false;
         }
+
+        let requested = requested_hashes.iter().collect::<HashSet<_>>();
+        let response = received_block_hashes
+            .iter()
+            .chain(missing_block_hashes)
+            .collect::<HashSet<_>>();
+        requested.len() == response_len && response.len() == response_len && requested == response
     }
 
     pub(crate) fn should_get_blocks(&self) -> bool {
@@ -468,6 +598,9 @@ impl BlocksProofRequest {
 }
 
 impl BlocksRequest {
+    pub(crate) fn contains(&self, hash: &Byte32) -> bool {
+        self.hashes.contains_key(&hash.unpack())
+    }
     fn new(hashes: Vec<Byte32>, when_sent: u64) -> Self {
         let hashes = hashes
             .into_iter()
@@ -483,7 +616,12 @@ impl BlocksRequest {
 
 impl TransactionsProofRequest {
     fn new(content: packed::GetTransactionsProof, when_sent: u64) -> Self {
-        Self { content, when_sent }
+        Self {
+            content,
+            when_sent,
+            owner: Arc::new(()),
+            uncorrelated_hint: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     pub(crate) fn last_hash(&self) -> Byte32 {
@@ -503,18 +641,23 @@ impl TransactionsProofRequest {
         received_tx_hashes: &[Byte32],
         missing_tx_hashes: &[Byte32],
     ) -> bool {
-        if self.content.tx_hashes().len() == received_tx_hashes.len() + missing_tx_hashes.len() {
-            let tx_hashes = received_tx_hashes
-                .iter()
-                .chain(missing_tx_hashes)
-                .collect::<HashSet<_>>();
-            self.content
-                .tx_hashes()
-                .into_iter()
-                .all(|hash| tx_hashes.contains(&hash))
-        } else {
-            false
+        let requested_hashes = self.content.tx_hashes().into_iter().collect::<Vec<_>>();
+        let Some(response_len) = received_tx_hashes
+            .len()
+            .checked_add(missing_tx_hashes.len())
+        else {
+            return false;
+        };
+        if requested_hashes.len() != response_len {
+            return false;
         }
+
+        let requested = requested_hashes.iter().collect::<HashSet<_>>();
+        let response = received_tx_hashes
+            .iter()
+            .chain(missing_tx_hashes)
+            .collect::<HashSet<_>>();
+        requested.len() == response_len && response.len() == response_len && requested == response
     }
 }
 
@@ -566,7 +709,7 @@ impl CheckPoints {
         if check_points.is_empty() {
             return Err(StatusCode::CheckPointsIsEmpty.into());
         }
-        if start_number % self.check_point_interval != 0 {
+        if !start_number.is_multiple_of(self.check_point_interval) {
             let errmsg = format!(
                 "check points should at `{} * N` but got {}",
                 self.check_point_interval, start_number
@@ -682,18 +825,32 @@ impl LatestBlockFilterHashes {
             );
             return Err(StatusCode::Ignore.with_context(errmsg));
         }
-        let mut end_number = start_number + block_filter_hashes.len() as BlockNumber - 1;
-        if finalized_check_point_number >= end_number {
-            let errmsg = format!(
-                "finalized check point ({}) is not less than end number ({})",
-                finalized_check_point_number, end_number,
-            );
-            return Err(StatusCode::Ignore.with_context(errmsg));
-        }
         if start_number > last_proved_number {
             let errmsg = format!(
                 "start number ({}) is greater than the proved number ({})",
                 start_number, last_proved_number
+            );
+            return Err(StatusCode::Ignore.with_context(errmsg));
+        }
+        let mut end_number = match block_filter_hashes
+            .len()
+            .checked_add(start_number as usize)
+            .and_then(|v| v.checked_sub(1))
+        {
+            Some(v) => v as BlockNumber,
+            None => {
+                let errmsg = format!(
+                    "overflow computing end number: start_number ({}) + len ({}) - 1",
+                    start_number,
+                    block_filter_hashes.len()
+                );
+                return Err(StatusCode::Ignore.with_context(errmsg));
+            }
+        };
+        if finalized_check_point_number >= end_number {
+            let errmsg = format!(
+                "finalized check point ({}) is not less than end number ({})",
+                finalized_check_point_number, end_number,
             );
             return Err(StatusCode::Ignore.with_context(errmsg));
         }
@@ -738,7 +895,13 @@ impl LatestBlockFilterHashes {
         } else {
             let diff = start_number - finalized_check_point_number;
             let index = diff as usize - 2;
-            let filter_hash = &self.inner[index];
+            let Some(filter_hash) = self.inner.get(index) else {
+                let errmsg = format!(
+                    "filter hash index {index} out of bounds, inner len: {}",
+                    self.inner.len()
+                );
+                return Err(StatusCode::Ignore.with_context(errmsg));
+            };
             if filter_hash != parent_block_filter_hash {
                 let errmsg = format!(
                     "filter hash for block {} is {:#x} but parent hash is {:#}",
@@ -772,12 +935,6 @@ impl LatestBlockFilterHashes {
         } else {
             Ok(None)
         }
-    }
-}
-
-impl Default for PeerState {
-    fn default() -> Self {
-        Self::Initialized
     }
 }
 
@@ -973,8 +1130,21 @@ impl PeerState {
         }
     }
 
+    fn receive_last_state_if_not_stale(
+        self,
+        new_last_state: LastState,
+    ) -> Result<(Self, bool), Status> {
+        let should_update = self.get_last_state().is_none_or(|current| {
+            new_last_state.as_ref().total_difficulty() >= current.as_ref().total_difficulty()
+        });
+        if !should_update {
+            return Ok((self, false));
+        }
+        Ok((self.receive_last_state(new_last_state)?, true))
+    }
+
     fn request_last_state_proof(
-        mut self,
+        self,
         new_request: ProveRequest,
         new_when_sent: u64,
     ) -> Result<Self, Status> {
@@ -1000,6 +1170,19 @@ impl PeerState {
                 };
                 Ok(new_state)
             }
+            _ => {
+                let errmsg = format!("{} request last state proof", self);
+                Err(StatusCode::IncorrectLastState.with_context(errmsg))
+            }
+        }
+    }
+
+    fn replace_last_state_proof(
+        mut self,
+        new_request: ProveRequest,
+        new_when_sent: u64,
+    ) -> Result<Self, Status> {
+        match self {
             Self::RequestFirstLastStateProof {
                 ref mut request,
                 ref mut when_sent,
@@ -1015,7 +1198,7 @@ impl PeerState {
                 Ok(self)
             }
             _ => {
-                let errmsg = format!("{} request last state proof", self);
+                let errmsg = format!("{} replace last state proof", self);
                 Err(StatusCode::IncorrectLastState.with_context(errmsg))
             }
         }
@@ -1037,6 +1220,30 @@ impl PeerState {
                 let errmsg = format!("{} receive last state proof", self);
                 Err(StatusCode::IncorrectLastState.with_context(errmsg))
             }
+        }
+    }
+
+    fn clear_last_state_proof(self) -> Self {
+        match self {
+            Self::RequestFirstLastStateProof { last_state, .. } => {
+                Self::OnlyHasLastState { last_state }
+            }
+            Self::RequestNewLastStateProof {
+                last_state,
+                prove_state,
+                ..
+            } => Self::Ready {
+                last_state,
+                prove_state,
+            },
+            state => state,
+        }
+    }
+
+    fn clear_prove_state(self) -> Self {
+        match self {
+            Self::Ready { last_state, .. } => Self::OnlyHasLastState { last_state },
+            state => state,
         }
     }
 
@@ -1092,7 +1299,9 @@ impl Peer {
             state: Default::default(),
             blocks_proof_request: None,
             blocks_request: None,
+            unavailable_proof_anchor: None,
             txs_proof_request: None,
+            matched_misses: HashMap::new(),
             check_points,
             latest_block_filter_hashes,
         }
@@ -1146,6 +1355,7 @@ impl Peers {
 
         Self {
             inner: Default::default(),
+            pending_continuity: DashMap::new(),
             fetching_headers: DashMap::new(),
             fetching_txs: DashMap::new(),
             matched_blocks: Default::default(),
@@ -1160,7 +1370,7 @@ impl Peers {
     }
 
     pub(crate) fn required_peers_count(&self) -> usize {
-        let required_peers_count = ((self.get_max_outbound_peers() + 1) / 2) as usize;
+        let required_peers_count = self.get_max_outbound_peers().div_ceil(2) as usize;
         if required_peers_count == 0 {
             panic!("max outbound peers shouldn't be zero!");
         }
@@ -1213,9 +1423,23 @@ impl Peers {
     }
     pub(crate) fn mark_fetching_headers_missing(&self, block_hashes: &[Byte32]) {
         for block_hash in block_hashes {
-            if let Some(mut value) = self.fetching_headers.get_mut(block_hash) {
-                value.missing = true;
-            }
+            self.fetching_headers
+                .entry(block_hash.clone())
+                .and_modify(|info| {
+                    // Block was already in fetching_headers, mark as missing
+                    info.missing = true;
+                })
+                .or_insert_with(|| {
+                    // Block not in fetching_headers (e.g., loaded from matched_blocks DB)
+                    // Insert with missing=true to prevent infinite retry loop
+                    // This will be cleaned up when the DB range is removed
+                    FetchInfo {
+                        added_ts: unix_time_as_millis(),
+                        first_sent: 0,
+                        timeout: false,
+                        missing: true,
+                    }
+                });
         }
     }
     pub(crate) fn mark_fetching_txs_missing(&self, tx_hashes: &[Byte32]) {
@@ -1225,6 +1449,32 @@ impl Peers {
             }
         }
     }
+
+    /// Clean up old missing entries from fetching_headers to prevent unbounded memory growth
+    /// This is called periodically to remove uncle blocks that were marked as missing
+    /// but are no longer needed (older than max_age_ms)
+    pub(crate) fn cleanup_old_missing_headers(&self, max_age_ms: u64) {
+        let now = unix_time_as_millis();
+        let mut removed_count = 0;
+
+        self.fetching_headers.retain(|_hash, info| {
+            if info.missing && now.saturating_sub(info.added_ts) > max_age_ms {
+                removed_count += 1;
+                false // Remove this entry
+            } else {
+                true // Keep this entry
+            }
+        });
+
+        if removed_count > 0 {
+            log::debug!(
+                "Cleaned up {} old missing headers (age > {}ms)",
+                removed_count,
+                max_age_ms
+            );
+        }
+    }
+
     // mark all fetching hashes (headers/txs) as timeout
     pub(crate) fn mark_fetching_headers_timeout(&self, peer_index: PeerIndex) {
         if let Some(peer) = self.get_peer(&peer_index) {
@@ -1290,6 +1540,24 @@ impl Peers {
         *self.max_outbound_peers.write().expect("poisoned") = max_outbound_peers;
     }
 
+    pub(crate) fn queue_continuity(&self, peer: PeerIndex, previous: Byte32, state: ProveState) {
+        self.pending_continuity.insert(peer, (previous, state));
+    }
+    pub(crate) fn pending_continuity(&self, peer: PeerIndex) -> Option<(Byte32, ProveState)> {
+        self.pending_continuity
+            .get(&peer)
+            .map(|entry| entry.value().clone())
+    }
+    pub(crate) fn clear_continuity(&self, peer: PeerIndex) {
+        self.pending_continuity.remove(&peer);
+    }
+    pub(crate) fn continuity_peers(&self) -> Vec<PeerIndex> {
+        self.pending_continuity
+            .iter()
+            .map(|entry| *entry.key())
+            .collect()
+    }
+
     pub fn add_peer(&self, index: PeerIndex) {
         let peer = Peer::new(self.check_point_interval, self.start_check_point.clone());
         self.inner.insert(index, peer);
@@ -1299,10 +1567,8 @@ impl Peers {
         self.mark_fetching_headers_timeout(index);
         self.mark_fetching_txs_timeout(index);
         self.inner.remove(&index);
-        #[cfg(target_arch = "wasm32")]
-        self.rate_limiter.lock().await.retain_recent();
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ignore_error = self.rate_limiter.lock().map(|inner| inner.retain_recent());
+        self.pending_continuity.remove(&index);
+        mutex_lock!(self.rate_limiter).retain_recent();
     }
 
     pub(crate) fn get_peers_index(&self) -> Vec<PeerIndex> {
@@ -1369,6 +1635,25 @@ impl Peers {
         Ok(())
     }
 
+    pub(crate) fn update_last_state_if_not_stale(
+        &self,
+        index: PeerIndex,
+        last_state: LastState,
+    ) -> Result<bool, Status> {
+        if let Some(mut peer) = self.inner.get_mut(&index) {
+            let (next_state, updated) = peer
+                .state
+                .take()
+                .receive_last_state_if_not_stale(last_state)?;
+            peer.state = next_state;
+            return Ok(updated);
+        }
+        Ok(false)
+    }
+
+    /// Starts a new in-flight `GetLastStateProof` request for `index`.
+    ///
+    /// Returns `StatusCode::IncorrectLastState` if another proof request is already active.
     pub fn update_prove_request(
         &self,
         index: PeerIndex,
@@ -1381,6 +1666,30 @@ impl Peers {
         Ok(())
     }
 
+    pub(crate) fn replace_prove_request(
+        &self,
+        index: PeerIndex,
+        request: ProveRequest,
+    ) -> Result<(), Status> {
+        if let Some(mut peer) = self.inner.get_mut(&index) {
+            let now = unix_time_as_millis();
+            peer.state = peer.state.take().replace_last_state_proof(request, now)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear_prove_request(&self, index: PeerIndex) {
+        if let Some(mut peer) = self.inner.get_mut(&index) {
+            peer.state = peer.state.take().clear_last_state_proof();
+        }
+    }
+
+    pub(crate) fn clear_prove_state(&self, index: PeerIndex) {
+        if let Some(mut peer) = self.inner.get_mut(&index) {
+            peer.state = peer.state.take().clear_prove_state();
+        }
+    }
+
     pub fn update_prove_state(&self, index: PeerIndex, state: ProveState) -> Result<(), Status> {
         if let Some(mut peer) = self.inner.get_mut(&index) {
             let has_reorg = !state.reorg_last_headers.is_empty();
@@ -1390,6 +1699,12 @@ impl Peers {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn invalidate_latest_block_filter_hashes(&self, index: PeerIndex) {
+        if let Some(mut peer) = self.inner.get_mut(&index) {
+            peer.latest_block_filter_hashes.clear();
+        }
     }
 
     pub(crate) fn add_block(
@@ -1407,6 +1722,12 @@ impl Peers {
             }
             value.0
         })
+    }
+
+    pub(crate) fn finish_ordinal_download(&self, hash: &Byte32) {
+        for mut peer in self.inner.iter_mut() {
+            peer.value_mut().add_block(hash);
+        }
     }
 
     pub(crate) fn remove_fetching_header(&self, block_hash: &Byte32) -> bool {
@@ -1471,6 +1792,32 @@ impl Peers {
         }
     }
 
+    // A filter's hash is not committed by its GCS bytes. If no currently
+    // eligible peer can prove a required hash, recheck the filter positions;
+    // this is a retry hint, never evidence of completed coverage or a fork.
+    pub(crate) fn matched_hash_unavailable(
+        &self,
+        best_tip: &packed::Header,
+        matched: &HashMap<H256, (bool, Option<packed::Block>)>,
+    ) -> bool {
+        let peers = self.get_best_proved_peers(best_tip);
+        !peers.is_empty()
+            && matched.iter().any(|(hash, (proved, _))| {
+                !proved
+                    && peers.iter().all(|index| {
+                        let Some(peer) = self.get_peer(index) else {
+                            return false;
+                        };
+                        let Some(state) = peer.state.get_prove_state() else {
+                            return false;
+                        };
+                        let anchor = state.get_last_header().header().hash();
+                        self.matched_blocks_for_peer(*index, &anchor, vec![hash.pack()])
+                            .is_empty()
+                    })
+            })
+    }
+
     // get matched blocks which not yet downloaded and not in any BlocksRequest
     pub(crate) fn get_matched_blocks_to_prove(
         &self,
@@ -1489,15 +1836,64 @@ impl Peers {
         matched_blocks
             .iter()
             .filter_map(|(key, value)| {
-                if !proof_requested_hashes.contains(key) && !value.0 {
-                    Some(key.pack())
-                } else {
-                    None
+                // Skip if already in a proof request
+                if proof_requested_hashes.contains(key) {
+                    return None;
                 }
+                // Skip if already proved
+                if value.0 {
+                    return None;
+                }
+                Some(key.pack())
             })
             .take(limit)
             .collect()
     }
+    // Peer availability is advisory, bounded to the pending set and current anchor.
+    pub(crate) fn note_matched_misses(
+        &self,
+        index: PeerIndex,
+        request: &BlocksProofRequest,
+        hashes: &[Byte32],
+    ) {
+        if let Some(mut peer) = self.inner.get_mut(&index) {
+            if !peer
+                .blocks_proof_request
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(&current.owner, &request.owner))
+            {
+                return;
+            }
+            let now = unix_time_as_millis();
+            peer.matched_misses.retain(|_, (anchor, time)| {
+                *anchor == request.last_hash() && now.saturating_sub(*time) < MESSAGE_TIMEOUT
+            });
+            for hash in hashes {
+                peer.matched_misses
+                    .insert(hash.unpack(), (request.last_hash(), now));
+            }
+        }
+    }
+
+    pub(crate) fn matched_blocks_for_peer(
+        &self,
+        index: PeerIndex,
+        anchor: &Byte32,
+        hashes: Vec<Byte32>,
+    ) -> Vec<Byte32> {
+        let Some(mut peer) = self.inner.get_mut(&index) else {
+            return Vec::new();
+        };
+        let now = unix_time_as_millis();
+        peer.matched_misses.retain(|_, (previous, time)| {
+            previous == anchor && now.saturating_sub(*time) < MESSAGE_TIMEOUT
+        });
+        hashes
+            .into_iter()
+            .filter(|hash| !peer.matched_misses.contains_key(&hash.unpack()))
+            .collect()
+    }
+
     // get matched blocks which not yet downloaded and not in any BlocksRequest
     pub(crate) fn get_matched_blocks_to_download(
         &self,
@@ -1560,10 +1956,155 @@ impl Peers {
     ) {
         if let Some(mut peer) = self.inner.get_mut(&index) {
             peer.blocks_proof_request = request.map(|content| {
-                BlocksProofRequest::new(content, unix_time_as_millis(), should_get_blocks)
+                BlocksProofRequest::new(content, unix_time_as_millis(), should_get_blocks, None)
             });
         }
     }
+    pub(crate) fn update_matched_blocks_proof_request(
+        &self,
+        index: PeerIndex,
+        content: packed::GetBlocksProof,
+        start: u64,
+        count: u64,
+        revision: u64,
+    ) {
+        if let Some(mut peer) = self.inner.get_mut(&index) {
+            peer.blocks_proof_request = Some(BlocksProofRequest::new(
+                content,
+                unix_time_as_millis(),
+                true,
+                Some((start, count, revision)),
+            ));
+        }
+    }
+    pub(crate) fn owns_blocks_proof_request(
+        &self,
+        index: PeerIndex,
+        expected: &BlocksProofRequest,
+    ) -> bool {
+        self.inner.get(&index).is_some_and(|peer| {
+            peer.blocks_proof_request
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(&current.owner, &expected.owner))
+        })
+    }
+
+    /// Hints exclude only proof requests anchored at the unavailable tip.
+    /// Ordinary downloads and filter scheduling retain their existing policy.
+    pub(crate) fn can_request_proof(&self, index: PeerIndex, anchor: &Byte32) -> bool {
+        self.inner
+            .get(&index)
+            .is_some_and(|peer| peer.unavailable_proof_anchor.as_ref() != Some(anchor))
+    }
+
+    pub(crate) fn retire_proof_requests_anchored_at(&self, anchor: &Byte32) {
+        for mut item in self.inner.iter_mut() {
+            let peer = item.value_mut();
+            if let Some(request) = peer
+                .blocks_proof_request
+                .as_ref()
+                .filter(|request| request.last_hash().as_slice() == anchor.as_slice())
+                .cloned()
+            {
+                for hash in request.block_hashes() {
+                    if let Some(mut info) = self.fetching_headers.get_mut(&hash.pack()) {
+                        info.timeout = true;
+                    }
+                }
+                peer.blocks_proof_request = None;
+            }
+            if let Some(request) = peer
+                .txs_proof_request
+                .as_ref()
+                .filter(|request| request.last_hash().as_slice() == anchor.as_slice())
+                .cloned()
+            {
+                for hash in request.tx_hashes() {
+                    if let Some(mut info) = self.fetching_txs.get_mut(&hash.pack()) {
+                        info.timeout = true;
+                    }
+                }
+                peer.txs_proof_request = None;
+            }
+        }
+    }
+
+    /// Retire only the locally captured operation, including across handler awaits.
+    /// Retry eligibility is recorded before its hash list is removed.
+    pub(crate) fn finish_blocks_proof_request(
+        &self,
+        index: PeerIndex,
+        expected: &BlocksProofRequest,
+        retry: bool,
+        unavailable_anchor: bool,
+    ) -> bool {
+        let Some(mut peer) = self.inner.get_mut(&index) else {
+            return false;
+        };
+        if !peer
+            .blocks_proof_request
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(&current.owner, &expected.owner))
+        {
+            return false;
+        }
+        if retry {
+            for hash in expected.block_hashes() {
+                if let Some(mut info) = self.fetching_headers.get_mut(&hash.pack()) {
+                    info.timeout = true;
+                }
+            }
+        }
+        if unavailable_anchor {
+            peer.unavailable_proof_anchor = Some(expected.last_hash());
+        }
+        peer.blocks_proof_request = None;
+        true
+    }
+
+    pub(crate) fn finish_txs_proof_request(
+        &self,
+        index: PeerIndex,
+        expected: &TransactionsProofRequest,
+        retry: bool,
+        unavailable_anchor: bool,
+    ) -> bool {
+        let Some(mut peer) = self.inner.get_mut(&index) else {
+            return false;
+        };
+        if !peer
+            .txs_proof_request
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(&current.owner, &expected.owner))
+        {
+            return false;
+        }
+        if retry {
+            for hash in expected.tx_hashes() {
+                if let Some(mut info) = self.fetching_txs.get_mut(&hash.pack()) {
+                    info.timeout = true;
+                }
+            }
+        }
+        if unavailable_anchor {
+            peer.unavailable_proof_anchor = Some(expected.last_hash());
+        }
+        peer.txs_proof_request = None;
+        true
+    }
+
+    pub(crate) fn owns_txs_proof_request(
+        &self,
+        index: PeerIndex,
+        expected: &TransactionsProofRequest,
+    ) -> bool {
+        self.inner.get(&index).is_some_and(|peer| {
+            peer.txs_proof_request
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(&current.owner, &expected.owner))
+        })
+    }
+
     pub(crate) fn update_blocks_request(&self, index: PeerIndex, hashes: Option<Vec<Byte32>>) {
         if let Some(mut peer) = self.inner.get_mut(&index) {
             peer.blocks_request =
@@ -1644,53 +2185,25 @@ impl Peers {
             Err(StatusCode::PeerIsNotFound.into())
         }
     }
-    #[cfg(target_arch = "wasm32")]
     pub(crate) async fn update_min_filtered_block_number(
         &self,
         min_filtered_block_number: BlockNumber,
     ) {
         let should_cached_check_point_index =
             self.calc_cached_check_point_index_when_sync_at(min_filtered_block_number + 1);
-        let current_cached_check_point_index = self.cached_block_filter_hashes.read().await.0;
+        let current_cached_check_point_index = read_lock!(self.cached_block_filter_hashes).0;
         if current_cached_check_point_index != should_cached_check_point_index {
-            let mut tmp = self.cached_block_filter_hashes.write().await;
-            tmp.0 = should_cached_check_point_index;
-            tmp.1.clear();
-        }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn update_min_filtered_block_number(&self, min_filtered_block_number: BlockNumber) {
-        let should_cached_check_point_index =
-            self.calc_cached_check_point_index_when_sync_at(min_filtered_block_number + 1);
-        let current_cached_check_point_index =
-            self.cached_block_filter_hashes.read().expect("poisoned").0;
-        if current_cached_check_point_index != should_cached_check_point_index {
-            let mut tmp = self.cached_block_filter_hashes.write().expect("poisoned");
+            let mut tmp = write_lock!(self.cached_block_filter_hashes);
             tmp.0 = should_cached_check_point_index;
             tmp.1.clear();
         }
     }
 
-    #[cfg(target_arch = "wasm32")]
     pub(crate) async fn get_cached_block_filter_hashes(&self) -> (u32, Vec<packed::Byte32>) {
-        self.cached_block_filter_hashes.read().await.clone()
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn get_cached_block_filter_hashes(&self) -> (u32, Vec<packed::Byte32>) {
-        self.cached_block_filter_hashes
-            .read()
-            .expect("poisoned")
-            .clone()
+        read_lock!(self.cached_block_filter_hashes).clone()
     }
     pub(crate) async fn update_cached_block_filter_hashes(&self, hashes: Vec<packed::Byte32>) {
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.cached_block_filter_hashes.write().await.1 = hashes;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.cached_block_filter_hashes.write().expect("poisoned").1 = hashes;
-        }
+        write_lock!(self.cached_block_filter_hashes).1 = hashes;
     }
 
     pub(crate) async fn if_cached_block_filter_hashes_require_update(
@@ -1698,10 +2211,7 @@ impl Peers {
         finalized_check_point_index: u32,
     ) -> Option<BlockNumber> {
         let (cached_index, cached_length) = {
-            #[cfg(target_arch = "wasm32")]
-            let tmp = self.cached_block_filter_hashes.read().await;
-            #[cfg(not(target_arch = "wasm32"))]
-            let tmp = self.cached_block_filter_hashes.read().expect("poisoned");
+            let tmp = read_lock!(self.cached_block_filter_hashes);
             (tmp.0, tmp.1.len())
         };
         if cached_index >= finalized_check_point_index {
@@ -1879,19 +2389,41 @@ impl Peers {
                 .get_latest_block_filter_hashes(finalized_check_point_index)
                 .len();
             finalized_check_point_number + latest_block_filter_hashes_count as BlockNumber
-                >= min_filtered_block_number + 1
+                > min_filtered_block_number
         } else {
             // Check:
             // - If cached block filter hashes is same check point as the required,
             // - If all block filter hashes in that check point are downloaded.
-            #[cfg(target_arch = "wasm32")]
             let cached_data = self.get_cached_block_filter_hashes().await;
-            #[cfg(not(target_arch = "wasm32"))]
-            let cached_data = self.get_cached_block_filter_hashes();
 
             let current_cached_check_point_index = cached_data.0;
             should_cached_check_point_index == current_cached_check_point_index
                 && cached_data.1.len() as BlockNumber == self.check_point_interval
+        }
+    }
+
+    /// A hashless hint grants timeout leniency, never request attribution. Even
+    /// a replay cannot shorten or extend the captured owner's original deadline.
+    /// Expiration releases retryable work without punishing an otherwise live peer.
+    pub(crate) fn expire_hinted_proof_requests(&self, now: u64) {
+        let peers: Vec<_> = self
+            .inner
+            .iter()
+            .map(|item| (*item.key(), item.value().clone()))
+            .collect();
+        for (index, peer) in peers {
+            if let Some(request) = peer.blocks_proof_request.filter(|request| {
+                request.uncorrelated_hint.load(Ordering::Relaxed)
+                    && now.saturating_sub(request.when_sent) > MESSAGE_TIMEOUT
+            }) {
+                self.finish_blocks_proof_request(index, &request, true, false);
+            }
+            if let Some(request) = peer.txs_proof_request.filter(|request| {
+                request.uncorrelated_hint.load(Ordering::Relaxed)
+                    && now.saturating_sub(request.when_sent) > MESSAGE_TIMEOUT
+            }) {
+                self.finish_txs_proof_request(index, &request, true, false);
+            }
         }
     }
 
@@ -1984,7 +2516,9 @@ impl Peers {
         self.inner.iter().find_map(|item| {
             let (peer_index, peer) = item.pair();
             peer.state.get_prove_state().and_then(|prove_state| {
-                if prove_state.is_same_as(header) {
+                if prove_state.is_same_as(header)
+                    && !self.pending_continuity.contains_key(peer_index)
+                {
                     Some((*peer_index, prove_state.clone()))
                 } else {
                     None
@@ -2026,22 +2560,10 @@ impl Peers {
         if self.bad_message_allowed_each_hour == 0 {
             return true;
         }
-        #[cfg(target_arch = "wasm32")]
-        let result = self
-            .rate_limiter
-            .lock()
-            .await
+        mutex_lock!(self.rate_limiter)
             .check_key(&peer_index)
             .map_err(|_| ())
-            .is_err();
-        #[cfg(not(target_arch = "wasm32"))]
-        let result = self
-            .rate_limiter
-            .lock()
-            .map_err(|_| ())
-            .and_then(|inner| inner.check_key(&peer_index).map_err(|_| ()))
-            .is_err();
-        result
+            .is_err()
     }
 }
 
@@ -2061,4 +2583,267 @@ fn if_verifiable_headers_are_same(lhs: &VerifiableHeader, rhs: &VerifiableHeader
                     .expect("checked: is not none")
                     .as_slice()))
         && lhs.total_difficulty() == rhs.total_difficulty()
+}
+
+#[cfg(test)]
+mod request_ownership_tests {
+    use super::*;
+
+    #[test]
+    fn identical_block_request_replacement_is_not_retired_or_requeued_by_old_owner() {
+        for retry in [false, true] {
+            let peers = Peers::new(2, 2000, (0, Byte32::zero()), 10);
+            let peer = PeerIndex::new(1);
+            peers.add_peer(peer);
+            let hash = Byte32::new([31; 32]);
+            peers
+                .fetching_headers
+                .insert(hash.clone(), FetchInfo::new(1, 77, false, false));
+            let wire = packed::GetBlocksProof::new_builder()
+                .block_hashes(vec![hash.clone()].pack())
+                .build();
+            let old = BlocksProofRequest::new(wire.clone(), 77, false, None);
+            let replacement = BlocksProofRequest::new(wire, 77, false, None);
+            peers.inner.get_mut(&peer).unwrap().blocks_proof_request = Some(replacement.clone());
+            assert!(!peers.finish_blocks_proof_request(peer, &old, true, false));
+            assert!(!peers.finish_blocks_proof_request(peer, &old, true, true));
+            assert!(peers.can_request_proof(peer, &old.last_hash()));
+            assert!(!peers.fetching_headers.get(&hash).unwrap().timeout);
+            assert!(peers.finish_blocks_proof_request(peer, &replacement, retry, false));
+            assert_eq!(peers.fetching_headers.get(&hash).unwrap().timeout, retry);
+            assert!(peers
+                .get_peer(&peer)
+                .unwrap()
+                .get_blocks_proof_request()
+                .is_none());
+            assert_eq!(peers.get_headers_to_fetch().contains(&hash), retry);
+        }
+    }
+
+    #[test]
+    fn identical_transaction_request_replacement_is_not_retired_or_requeued_by_old_owner() {
+        for retry in [false, true] {
+            let peers = Peers::new(2, 2000, (0, Byte32::zero()), 10);
+            let peer = PeerIndex::new(1);
+            peers.add_peer(peer);
+            let hash = Byte32::new([31; 32]);
+            peers
+                .fetching_txs
+                .insert(hash.clone(), FetchInfo::new(1, 77, false, false));
+            let wire = packed::GetTransactionsProof::new_builder()
+                .tx_hashes(vec![hash.clone()].pack())
+                .build();
+            let old = TransactionsProofRequest::new(wire.clone(), 77);
+            let replacement = TransactionsProofRequest::new(wire, 77);
+            peers.inner.get_mut(&peer).unwrap().txs_proof_request = Some(replacement.clone());
+            assert!(!peers.finish_txs_proof_request(peer, &old, true, false));
+            assert!(!peers.finish_txs_proof_request(peer, &old, true, true));
+            assert!(peers.can_request_proof(peer, &old.last_hash()));
+            assert!(!peers.fetching_txs.get(&hash).unwrap().timeout);
+            assert!(peers.finish_txs_proof_request(peer, &replacement, retry, false));
+            assert_eq!(peers.fetching_txs.get(&hash).unwrap().timeout, retry);
+            assert!(peers
+                .get_peer(&peer)
+                .unwrap()
+                .get_txs_proof_request()
+                .is_none());
+            assert_eq!(peers.get_txs_to_fetch().contains(&hash), retry);
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof_hash_validation_tests {
+    use super::*;
+
+    fn assert_exact_hash_partition(mut check: impl FnMut(&[Byte32], &[Byte32]) -> bool) {
+        let a = Byte32::new([1; 32]);
+        let b = Byte32::new([2; 32]);
+        let c = Byte32::new([3; 32]);
+        let extra = Byte32::new([4; 32]);
+
+        assert!(check(&[c.clone(), a.clone()], &[b.clone()]));
+        assert!(!check(&[a.clone(), extra.clone()], &[c.clone()]));
+        assert!(!check(&[a.clone(), b.clone()], &[extra.clone()]));
+        assert!(!check(&[a.clone(), a.clone()], &[c.clone()]));
+        assert!(!check(&[a.clone()], &[b.clone(), b.clone()]));
+        assert!(!check(&[a.clone(), b.clone()], &[b.clone()]));
+    }
+
+    #[test]
+    fn block_proof_hashes_must_be_an_exact_unique_partition_of_the_request() {
+        let hashes = vec![
+            Byte32::new([1; 32]),
+            Byte32::new([2; 32]),
+            Byte32::new([3; 32]),
+        ];
+        let request = BlocksProofRequest::new(
+            packed::GetBlocksProof::new_builder()
+                .block_hashes(hashes.pack())
+                .build(),
+            0,
+            false,
+            None,
+        );
+
+        assert_exact_hash_partition(|received, missing| {
+            request.check_block_hashes(received, missing)
+        });
+
+        let duplicate_request = BlocksProofRequest::new(
+            packed::GetBlocksProof::new_builder()
+                .block_hashes(
+                    vec![
+                        Byte32::new([1; 32]),
+                        Byte32::new([1; 32]),
+                        Byte32::new([3; 32]),
+                    ]
+                    .pack(),
+                )
+                .build(),
+            0,
+            false,
+            None,
+        );
+        assert!(!duplicate_request.check_block_hashes(
+            &[Byte32::new([1; 32]), Byte32::new([2; 32])],
+            &[Byte32::new([3; 32])]
+        ));
+    }
+
+    #[test]
+    fn transaction_proof_hashes_must_be_an_exact_unique_partition_of_the_request() {
+        let hashes = vec![
+            Byte32::new([1; 32]),
+            Byte32::new([2; 32]),
+            Byte32::new([3; 32]),
+        ];
+        let request = TransactionsProofRequest::new(
+            packed::GetTransactionsProof::new_builder()
+                .tx_hashes(hashes.pack())
+                .build(),
+            0,
+        );
+
+        assert_exact_hash_partition(|received, missing| request.check_tx_hashes(received, missing));
+
+        let duplicate_request = TransactionsProofRequest::new(
+            packed::GetTransactionsProof::new_builder()
+                .tx_hashes(
+                    vec![
+                        Byte32::new([1; 32]),
+                        Byte32::new([1; 32]),
+                        Byte32::new([3; 32]),
+                    ]
+                    .pack(),
+                )
+                .build(),
+            0,
+        );
+        assert!(!duplicate_request.check_tx_hashes(
+            &[Byte32::new([1; 32]), Byte32::new([2; 32])],
+            &[Byte32::new([3; 32])]
+        ));
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "peers/recovery_tests.rs"]
+mod recovery_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "peers/missing_tests.rs"]
+mod missing_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod replacement_work_binding_tests {
+    use super::{
+        AuthenticatedRollbackBoundary, Byte32, LastState, ProveRequest, VerifiedReplacementWork,
+    };
+    use crate::tests::{
+        prelude::{ChainExt, RunningChainExt, SnapshotExt},
+        utils::MockChain,
+    };
+    use ckb_types::{
+        packed,
+        prelude::{Builder, Entity, Pack},
+        utilities::merkle_mountain_range::VerifiableHeader,
+        U256,
+    };
+
+    #[test]
+    fn verified_replacement_work_is_bound_to_the_candidate_and_exact_request() {
+        let chain = MockChain::new_with_dummy_pow("replacement-work-binding").start();
+        chain.mine_to(3);
+        let snapshot = chain.shared().snapshot();
+        let genesis = chain.consensus().genesis_block();
+        let accepted_tip = Byte32::new([7; 32]);
+        let candidate: VerifiableHeader = snapshot
+            .get_verifiable_header_by_number(2)
+            .expect("candidate header")
+            .into();
+        let candidate_hash = candidate.header().hash();
+        let start_number: packed::Uint64 = 0u64.pack();
+        let last_n_blocks: packed::Uint64 = 1u64.pack();
+        let content = packed::GetLastStateProof::new_builder()
+            .last_hash(candidate_hash.clone())
+            .start_hash(genesis.header().hash())
+            .start_number(start_number)
+            .last_n_blocks(last_n_blocks)
+            .difficulty_boundary(U256::zero().pack())
+            .build();
+        let mut request = ProveRequest::new(LastState::new(candidate.clone()), content.clone());
+        request.replacement_work_recovery(accepted_tip.clone());
+        let verified = VerifiedReplacementWork::new(
+            accepted_tip.clone(),
+            candidate_hash.clone(),
+            content.clone(),
+            Some(AuthenticatedRollbackBoundary::new(
+                accepted_tip.clone(),
+                candidate_hash.clone(),
+                1,
+                genesis.header().hash(),
+            )),
+        );
+        assert!(verified.matches_request(&accepted_tip, &candidate_hash, &request));
+
+        let changed_content = content
+            .clone()
+            .as_builder()
+            .difficulty_boundary(U256::one().pack())
+            .build();
+        let mut changed_request = ProveRequest::new(LastState::new(candidate), changed_content);
+        changed_request.replacement_work_recovery(accepted_tip.clone());
+        assert!(!verified.matches_request(&accepted_tip, &candidate_hash, &changed_request));
+
+        let other_candidate: VerifiableHeader = snapshot
+            .get_verifiable_header_by_number(3)
+            .expect("replacement candidate")
+            .into();
+        let other_hash = other_candidate.header().hash();
+        let mismatched_boundary_work = VerifiedReplacementWork::new(
+            accepted_tip.clone(),
+            candidate_hash.clone(),
+            content.clone(),
+            Some(AuthenticatedRollbackBoundary::new(
+                accepted_tip.clone(),
+                other_hash.clone(),
+                1,
+                genesis.header().hash(),
+            )),
+        );
+        assert!(!mismatched_boundary_work.matches_request(
+            &accepted_tip,
+            &candidate_hash,
+            &request
+        ));
+        let other_content = content
+            .clone()
+            .as_builder()
+            .last_hash(other_hash.clone())
+            .build();
+        let mut other_request = ProveRequest::new(LastState::new(other_candidate), other_content);
+        other_request.replacement_work_recovery(accepted_tip.clone());
+        assert!(!verified.matches_request(&accepted_tip, &other_hash, &other_request));
+    }
 }

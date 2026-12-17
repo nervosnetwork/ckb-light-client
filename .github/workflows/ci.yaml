@@ -1,18 +1,24 @@
 name: CI
+# Linux jobs are pinned to ubuntu-24.04 on purpose: `ubuntu-latest` now resolves to
+# ubuntu-26.04, whose GCC 15 no longer includes <cstdint> transitively from the C++
+# standard headers, and the vendored rocksdb 8.5.4 (via ckb-rocksdb 0.21.2) fails to
+# compile there ("'uint64_t' has not been declared"). Move back to ubuntu-latest once
+# rocksdb is bumped to a version that builds with GCC 15.
 on:
   push:
     branches: [ master, develop ]
   pull_request:
     branches: [ master, develop ]
+  workflow_dispatch: 
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
   RUST_BACKTRACE: full
-  RUST_TOOLCHAIN: 1.85.0
+  RUST_TOOLCHAIN: 1.95.0
 jobs:
   rustfmt:
     name: Checks / Format
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout the Repository
         uses: actions/checkout@v4
@@ -24,7 +30,7 @@ jobs:
         run: make fmt
   clippy:
     name: Checks / Clippy
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout the Repository
         uses: actions/checkout@v4
@@ -36,33 +42,52 @@ jobs:
           rustup target add wasm32-unknown-unknown
       - name: Lint Check
         run: make clippy
+      - name: Lint Check (SQLite)
+        run: make clippy-sqlite
   test-wasm:
     name: Tests / Build & Test (Wasm)
     needs: [ rustfmt, clippy ]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout the Repository
         uses: actions/checkout@v4
       - name: Setup nodejs
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
+      - name: Setup Chrome
+        id: chrome
+        uses: browser-actions/setup-chrome@v2
+        with:
+          chrome-version: stable
+          install-chromedriver: true
+      - name: Install cargo-binstall
+        uses: cargo-bins/cargo-binstall@v1.16.3
       - name: Install dependencies
         run: |
-          cargo install wasm-pack
+          cargo binstall wasm-pack
       - name: Build
         run: |
           make build-wasm
       - name: Run unit-tests with wasm-pack
         run: |
           make test-wasm
+      - name: Run IndexedDB browser regressions
+        env:
+          CHROME: ${{ steps.chrome.outputs.chrome-path }}
+          CHROMEDRIVER: ${{ steps.chrome.outputs.chromedriver-path }}
+          # Chrome for Testing cannot use the Ubuntu runner's restricted user namespaces.
+          CHROME_NO_SANDBOX: '1'
+        run: |
+          node -e 'require("node:fs").writeFileSync("wasm/light-client-db-worker/webdriver.json", JSON.stringify({"goog:chromeOptions":{binary:process.env.CHROME}}))'
+          make test-wasm-browser
   test:
     name: Tests / Build & Test
     needs: [ rustfmt, clippy ]
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ ubuntu-latest, macos-latest, windows-2022 ]
+        os: [ ubuntu-24.04, macos-latest, windows-2022 ]
     steps:
       - name: Checkout the Repository
         uses: actions/checkout@v4
@@ -76,6 +101,10 @@ jobs:
           echo "LIBCLANG_PATH=$($HOME)/scoop/apps/llvm/current/bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           echo "$env:USERPROFILE\scoop\shims" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           scoop install llvm yasm
+      - name: Setup stack size on Windows
+        if: matrix.os == 'windows-2022'
+        run: |
+          $env:RUSTFLAGS="-C link-args=/STACK:67108864"
       - name: Build
         run: make build
       - name: UnitTest
@@ -84,13 +113,27 @@ jobs:
       - name: UnitTest
         if: matrix.os == 'macos-latest'
         run: make test-portable
+  test-sqlite:
+    name: Tests / Build & Test (SQLite)
+    needs: [ rustfmt, clippy ]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ ubuntu-24.04, macos-latest, windows-2022 ]
+    steps:
+      - name: Checkout the Repository
+        uses: actions/checkout@v4
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+      - name: UnitTest (SQLite)
+        run: make test-sqlite
   code_coverage:
     name: Code Coverage
     needs: [ test ]
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ ubuntu-latest ]
+        os: [ ubuntu-24.04 ]
     env:
       OS: ${{ matrix.os }}
     steps:

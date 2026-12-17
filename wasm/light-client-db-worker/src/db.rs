@@ -1,224 +1,273 @@
-use anyhow::{anyhow, Context};
+use std::future::Future;
+
+use anyhow::{anyhow, bail, Context};
 use idb::{
-    CursorDirection, Database, DatabaseEvent, Factory, IndexParams, KeyPath, KeyRange,
-    ManagedCursor, ObjectStore, ObjectStoreParams, TransactionMode, TransactionResult,
+    Database, DatabaseEvent, Factory, IndexParams, KeyPath, KeyRange, ManagedCursor, ObjectStore,
+    ObjectStoreParams, TransactionMode, TransactionResult,
 };
 use light_client_db_common::{
-    ckb_cursor_direction_to_idb, DbCommandRequest, DbCommandResponse, KV,
+    iterator_direction_to_idb, BatchOperation, DbCommandRequest, DbCommandResponse,
+    IteratorDirection, IteratorStart, KVPair,
 };
 use log::debug;
 
 use crate::STORE_NAME;
 
+async fn commit_batch(
+    db: &Database,
+    store_name: &str,
+    operations: Vec<BatchOperation>,
+) -> anyhow::Result<DbCommandResponse> {
+    let transaction = db
+        .transaction(&[store_name], TransactionMode::ReadWrite)
+        .map_err(|e| anyhow!("Failed to create batch transaction: {e:?}"))?;
+    let result: anyhow::Result<()> = async {
+        let store = transaction
+            .object_store(store_name)
+            .map_err(|e| anyhow!("Unable to find store {store_name}: {e:?}"))?;
+        for operation in operations {
+            match operation {
+                BatchOperation::Put(kv) => {
+                    let key = serde_wasm_bindgen::to_value(&kv.key)
+                        .map_err(|e| anyhow!("Failed to serialize batch key: {e:?}"))?;
+                    let value = serde_wasm_bindgen::to_value(&kv)
+                        .map_err(|e| anyhow!("Failed to serialize batch value: {e:?}"))?;
+                    store
+                        .put(&value, Some(&key))
+                        .map_err(|e| anyhow!("Failed to send batch put request: {e:?}"))?
+                        .await
+                        .map_err(|e| anyhow!("Failed to put in batch: {e:?}"))?;
+                }
+                BatchOperation::Delete(key) => {
+                    let key = serde_wasm_bindgen::to_value(&key)
+                        .map_err(|e| anyhow!("Failed to serialize batch key: {e:?}"))?;
+                    store
+                        .delete(key)
+                        .map_err(|e| anyhow!("Failed to send batch delete request: {e:?}"))?
+                        .await
+                        .map_err(|e| anyhow!("Failed to delete in batch: {e:?}"))?;
+                }
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Err(error) = result {
+        // A synchronous request/serialization failure does not abort IndexedDB
+        // automatically. Roll back earlier writes before returning the error.
+        // An asynchronous request failure may already have aborted it.
+        if let Ok(transaction) = transaction.abort() {
+            let _ = transaction.await;
+        }
+        return Err(error);
+    }
+    match transaction.await {
+        Ok(TransactionResult::Committed) => Ok(DbCommandResponse::Batch),
+        Ok(TransactionResult::Aborted) => bail!("Batch transaction aborted"),
+        Err(error) => bail!("Batch transaction failed: {error:?}"),
+    }
+}
+
 async fn open_iterator(
     store: &ObjectStore,
-    start_key_bound: &[u8],
-    order: CursorDirection,
-) -> Result<ManagedCursor, idb::Error> {
-    let index = store.index("key").unwrap();
-
+    start: &IteratorStart,
+    direction: IteratorDirection,
+) -> anyhow::Result<Option<ManagedCursor>> {
+    let index = store
+        .index("key")
+        .map_err(|error| anyhow!("Failed to open key index: {error:?}"))?;
+    let key = serde_wasm_bindgen::to_value(start.key())
+        .map_err(|error| anyhow!("Failed to serialize cursor key: {error:?}"))?;
+    let exclusive = Some(start.should_skip_first());
+    let range = match direction {
+        IteratorDirection::Forward => KeyRange::lower_bound(&key, exclusive),
+        IteratorDirection::Reverse => KeyRange::upper_bound(&key, exclusive),
+    }
+    .map_err(|error| anyhow!("Failed to create cursor range: {error:?}"))?;
     Ok(index
         .open_cursor(
-            Some(
-                match order {
-                    CursorDirection::NextUnique => KeyRange::lower_bound(
-                        &serde_wasm_bindgen::to_value(&start_key_bound).unwrap(),
-                        Some(false),
-                    ),
-                    CursorDirection::PrevUnique => KeyRange::upper_bound(
-                        &serde_wasm_bindgen::to_value(&start_key_bound).unwrap(),
-                        Some(false),
-                    ),
-                    _ => unreachable!(),
-                }
-                .unwrap()
-                .into(),
-            ),
-            Some(order),
-        )?
-        .await?
-        .unwrap()
-        .into_managed())
+            Some(range.into()),
+            Some(iterator_direction_to_idb(direction)),
+        )
+        .map_err(|error| anyhow!("Failed to send cursor request: {error:?}"))?
+        .await
+        .map_err(|error| anyhow!("Failed to open cursor: {error:?}"))?
+        .map(|cursor| cursor.into_managed()))
 }
 
-pub async fn collect_iterator<F>(
+async fn collect_iterator<F, FnFilterMap, FnFilterMapOutput>(
     store: &ObjectStore,
-    start_key_bound: &[u8],
-    order: CursorDirection,
+    start: &IteratorStart,
+    direction: IteratorDirection,
     take_while: F,
+    filter_map: FnFilterMap,
     limit: usize,
-    skip: usize,
-) -> anyhow::Result<Vec<KV>>
+    checked: bool,
+) -> anyhow::Result<Vec<KVPair>>
 where
     F: Fn(&[u8]) -> bool,
+    FnFilterMap: Fn(&[u8], &[u8]) -> FnFilterMapOutput,
+    FnFilterMapOutput: Future<Output = Option<Vec<u8>>>,
 {
-    let mut iter = open_iterator(store, start_key_bound, order)
-        .await
-        .map_err(|e| anyhow!("Failed to open iterator: {e:?}"))?;
-
-    let mut res = Vec::new();
-
-    let mut skip_index = 0;
-
-    if iter.key().is_err() {
-        return Ok(res);
+    let mut result = Vec::new();
+    if limit == 0 {
+        return Ok(result);
     }
-
-    let raw_kv = serde_wasm_bindgen::from_value::<KV>(
-        iter.value()
-            .map_err(|e| anyhow!("Failed to read value from cursor: {e:?}"))?
-            .unwrap(),
-    )
-    .unwrap();
-
-    if take_while(&raw_kv.key) {
-        skip_index += 1;
-        if skip_index > skip {
-            res.push(raw_kv);
+    let Some(mut cursor) = open_iterator(store, start, direction).await? else {
+        return Ok(result);
+    };
+    loop {
+        if cursor
+            .key()
+            .map_err(|error| anyhow!("Failed to read cursor key: {error:?}"))?
+            .is_none()
+        {
+            break;
         }
-    } else {
-        return Ok(res);
-    }
-    while iter.next(None).await.is_ok() {
-        if iter.key().is_err() {
-            return Ok(res);
+        let value = cursor
+            .value()
+            .map_err(|error| anyhow!("Failed to read cursor value: {error:?}"))?
+            .ok_or_else(|| anyhow!("Cursor key has no value"))?;
+        let row: KVPair = serde_wasm_bindgen::from_value(value)
+            .map_err(|error| anyhow!("Failed to decode cursor row: {error:?}"))?;
+        if !take_while(&row.key) {
+            break;
         }
-
-        if res.len() >= limit {
-            return Ok(res);
+        if let Some(value) = filter_map(&row.key, &row.value).await {
+            result.push(KVPair {
+                key: row.key,
+                value,
+            });
         }
-
-        let key = iter.key().unwrap();
-        if key.is_none() {
-            return Ok(res);
+        if result.len() == limit {
+            break;
         }
-
-        let raw_kv = serde_wasm_bindgen::from_value::<KV>(
-            iter.value()
-                .map_err(|e| anyhow!("Failed to read value from cursor: {e:?}"))?
-                .unwrap(),
-        )
-        .unwrap();
-        if take_while(&raw_kv.key) {
-            skip_index += 1;
-            if skip_index > skip {
-                res.push(raw_kv);
+        if let Err(error) = cursor.next(None).await {
+            if checked {
+                return Err(anyhow!("Failed to advance cursor: {error:?}"));
             }
-        } else {
-            return Ok(res);
+            // Legacy callers historically retain rows on advance failure.
+            // The owning command still checks whether the transaction aborted.
+            break;
         }
     }
-    Ok(res)
+    Ok(result)
 }
 
-async fn collect_iterator_keys<F>(
+async fn collect_iterator_keys<F, FnFilterMap, FnFilterMapOutput>(
     store: &ObjectStore,
-    start_key_bound: &[u8],
-    order: CursorDirection,
+    start: &IteratorStart,
+    direction: IteratorDirection,
     take_while: F,
+    filter_map: FnFilterMap,
     limit: usize,
-    skip: usize,
 ) -> anyhow::Result<Vec<Vec<u8>>>
 where
     F: Fn(&[u8]) -> bool,
+    FnFilterMap: Fn(&[u8]) -> FnFilterMapOutput,
+    FnFilterMapOutput: Future<Output = Option<Vec<u8>>>,
 {
-    let mut iter = open_iterator(store, start_key_bound, order)
-        .await
-        .map_err(|e| anyhow!("Failed to open iterator: {e:?}"))?;
-
-    let mut res = Vec::new();
-    let mut skip_index = 0;
-
-    if iter.key().is_err() {
-        return Ok(res);
+    let mut result = Vec::new();
+    if limit == 0 {
+        return Ok(result);
     }
-
-    let raw_key = serde_wasm_bindgen::from_value::<Vec<u8>>(
-        iter.key()
-            .map_err(|e| anyhow!("Failed to read value from cursor: {e:?}"))?
-            .unwrap(),
-    )
-    .unwrap();
-
-    if take_while(&raw_key) {
-        skip_index += 1;
-        if skip_index > skip {
-            res.push(raw_key);
+    let Some(mut cursor) = open_iterator(store, start, direction).await? else {
+        return Ok(result);
+    };
+    loop {
+        let Some(key) = cursor
+            .key()
+            .map_err(|error| anyhow!("Failed to read cursor key: {error:?}"))?
+        else {
+            break;
+        };
+        let key: Vec<u8> = serde_wasm_bindgen::from_value(key)
+            .map_err(|error| anyhow!("Failed to decode cursor key: {error:?}"))?;
+        if !take_while(&key) {
+            break;
         }
-    } else {
-        return Ok(res);
-    }
-
-    while iter.next(None).await.is_ok() {
-        if iter.key().is_err() {
-            return Ok(res);
+        if let Some(key) = filter_map(&key).await {
+            result.push(key);
         }
-
-        if res.len() >= limit {
-            return Ok(res);
+        if result.len() == limit {
+            break;
         }
-
-        let key = iter.key().unwrap();
-        if key.is_none() {
-            return Ok(res);
-        }
-
-        let raw_key = serde_wasm_bindgen::from_value::<Vec<u8>>(key.unwrap()).unwrap();
-        if take_while(&raw_key) {
-            skip_index += 1;
-            if skip_index > skip {
-                res.push(raw_key);
-            }
-        } else {
-            return Ok(res);
+        if cursor.next(None).await.is_err() {
+            // Preserve the legacy key-only collector's partial-result behavior.
+            break;
         }
     }
-    Ok(res)
+    Ok(result)
 }
 
-pub(crate) async fn handle_db_command<F>(
+pub(crate) async fn handle_db_command<F, FnFilterMap, FnFilterMapOutput>(
     db: &Database,
     store_name: &str,
     cmd: DbCommandRequest,
     invoke_take_while: F,
+    invoke_filter_map: FnFilterMap,
+    custom_store: Option<ObjectStore>,
 ) -> anyhow::Result<DbCommandResponse>
 where
     F: Fn(&[u8]) -> bool,
+    FnFilterMap: Fn(&[u8], &[u8], ObjectStore) -> FnFilterMapOutput + Clone,
+    FnFilterMapOutput: Future<Output = Option<Vec<u8>>>,
 {
     debug!("Handle command: {:?}", cmd);
-    let tx_mode = match cmd {
-        DbCommandRequest::Iterator { .. }
-        | DbCommandRequest::IteratorKey { .. }
-        | DbCommandRequest::GetRecordCount { .. } => TransactionMode::ReadOnly,
-        DbCommandRequest::Read { .. } => TransactionMode::ReadOnly,
-        DbCommandRequest::Put { .. } | DbCommandRequest::Delete { .. } => {
-            TransactionMode::ReadWrite
+
+    if let DbCommandRequest::Batch { operations } = cmd {
+        if custom_store.is_some() {
+            bail!("Cannot commit a batch inside an iterator transaction");
         }
+        return commit_batch(db, store_name, operations).await;
+    }
+
+    let (tran, store) = if let Some(store) = custom_store {
+        (None, store)
+    } else {
+        let tx_mode = match cmd {
+            DbCommandRequest::Iterator { .. }
+            | DbCommandRequest::IteratorKey { .. }
+            | DbCommandRequest::CheckedIterator { .. }
+            | DbCommandRequest::LegacyIterator { .. }
+            | DbCommandRequest::GetRecordCount { .. } => TransactionMode::ReadOnly,
+            DbCommandRequest::Read { .. } => TransactionMode::ReadOnly,
+            DbCommandRequest::Put { .. } | DbCommandRequest::Delete { .. } => {
+                TransactionMode::ReadWrite
+            }
+            DbCommandRequest::Batch { .. } => unreachable!(),
+        };
+        let tran = db
+            .transaction(&[&store_name], tx_mode)
+            .map_err(|e| anyhow!("Failed to create transaction: {:?}", e))?;
+
+        let store = tran
+            .object_store(store_name)
+            .map_err(|e| anyhow!("Unable to find store {}: {}", store_name, e))?;
+        (Some(tran), store)
     };
-    let tran = db
-        .transaction(&[&store_name], tx_mode)
-        .map_err(|e| anyhow!("Failed to create transaction: {:?}", e))?;
-
-    let store = tran
-        .object_store(store_name)
-        .map_err(|e| anyhow!("Unable to find store {}: {}", store_name, e))?;
-
+    // Published #304 clients used Iterator for checked calls too. Only an
+    // explicit legacy command may opt into partial rows on advance failure.
+    let checked = !matches!(cmd, DbCommandRequest::LegacyIterator { .. });
     let result = match cmd {
+        DbCommandRequest::Batch { .. } => unreachable!(),
         DbCommandRequest::GetRecordCount { prefix } => {
-            let lower_bound = serde_wasm_bindgen::to_value(&prefix).unwrap();
+            let lower_bound = serde_wasm_bindgen::to_value(&prefix)
+                .map_err(|e| anyhow!("Unable to convert prefix to JsValue: {:?}", e))?;
             let upper_bound = {
                 let mut upper_bound = prefix.clone();
                 upper_bound.push(255);
-                serde_wasm_bindgen::to_value(&upper_bound).unwrap()
+                serde_wasm_bindgen::to_value(&upper_bound)
+                    .map_err(|e| anyhow!("Unable to convert prefix to JsValue: {:?}", e))?
             };
+            let range = KeyRange::bound(&lower_bound, &upper_bound, Some(false), Some(false))
+                .map_err(|e| anyhow!("Unable to create key range: {:?}", e))?;
             let count = store
-                .count(Some(idb::Query::KeyRange(
-                    KeyRange::bound(&lower_bound, &upper_bound, Some(false), Some(false)).unwrap(),
-                )))
+                .count(Some(idb::Query::KeyRange(range)))
                 .map_err(|e| anyhow!("Unable to create query store size request: {}", e))?
                 .await
                 .map_err(|e| anyhow!("Unable to get store size: {}", e))?;
-
             DbCommandResponse::GetRecordCount {
                 count: count as usize,
             }
@@ -235,7 +284,11 @@ where
                         .map_err(|e| anyhow!("Failed to send get request: {:?}", e))?
                         .await
                         .map_err(|e| anyhow!("Failed to fetch value: {:?}", e))?
-                        .map(|v| serde_wasm_bindgen::from_value::<KV>(v).unwrap().value),
+                        .map(|value| {
+                            serde_wasm_bindgen::from_value::<KVPair>(value).map(|row| row.value)
+                        })
+                        .transpose()
+                        .map_err(|error| anyhow!("Failed to decode read value: {error:?}"))?,
                 );
             }
             DbCommandResponse::Read { values: res }
@@ -266,50 +319,79 @@ where
         }
 
         DbCommandRequest::Iterator {
-            start_key_bound,
-            order,
+            start,
+            direction,
             limit,
-            skip,
+        }
+        | DbCommandRequest::CheckedIterator {
+            start,
+            direction,
+            limit,
+        }
+        | DbCommandRequest::LegacyIterator {
+            start,
+            direction,
+            limit,
         } => {
             let kvs = collect_iterator(
                 &store,
-                &start_key_bound,
-                ckb_cursor_direction_to_idb(order),
+                &start,
+                direction,
                 invoke_take_while,
+                |key, value| {
+                    let key = key.to_vec();
+                    let value = value.to_vec();
+                    let store = store.clone();
+                    let invoke_filter_map = invoke_filter_map.clone();
+                    async move { invoke_filter_map(&key, &value, store.clone()).await }
+                },
                 limit,
-                skip,
+                checked,
             )
             .await
             .with_context(|| anyhow!("Failed to collect iterator"))?;
             debug!(
-                "Called iterator, args=<{:?}, {:?}, {:?}, {:?}>, result={:?}",
-                start_key_bound, order, limit, skip, kvs
+                "Called iterator, args=<{:?}, {:?}, {:?}>, result={:?}",
+                start, direction, limit, kvs
             );
             DbCommandResponse::Iterator { kvs }
         }
         DbCommandRequest::IteratorKey {
-            start_key_bound,
-            order,
+            start,
+            direction,
             limit,
-            skip,
         } => {
             let keys = collect_iterator_keys(
                 &store,
-                &start_key_bound,
-                ckb_cursor_direction_to_idb(order),
+                &start,
+                direction,
                 invoke_take_while,
+                |key| {
+                    let key = key.to_vec();
+                    let store = store.clone();
+                    let invoke_filter_map = invoke_filter_map.clone();
+                    async move { invoke_filter_map(&key, &[], store.clone()).await }
+                },
                 limit,
-                skip,
             )
             .await
             .with_context(|| anyhow!("Failed to collect iterator keys"))?;
             DbCommandResponse::IteratorKey { keys }
         }
     };
-    assert_eq!(TransactionResult::Committed, tran.await.unwrap());
+    if let Some(tran) = tran {
+        match tran.await {
+            Ok(TransactionResult::Committed) => {}
+            Ok(TransactionResult::Aborted) => bail!("Database transaction aborted"),
+            Err(error) => bail!("Database transaction failed: {error:?}"),
+        }
+    }
     debug!("Command result={:?}", result);
     Ok(result)
 }
+
+#[cfg(test)]
+mod tests;
 
 pub(crate) async fn open_database(database_name: impl AsRef<str>) -> anyhow::Result<Database> {
     let factory = Factory::new().map_err(|e| anyhow!("Failed to create db factory: {:?}", e))?;

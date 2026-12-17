@@ -16,7 +16,7 @@ use ckb_light_client_lib::{
         FilterProtocol, LightClientProtocol, Peers, PendingTxs, RelayProtocol, SyncProtocol,
         BAD_MESSAGE_ALLOWED_EACH_HOUR, CHECK_POINT_INTERVAL,
     },
-    storage::Storage,
+    storage::{LightClientStorage, Storage},
     utils,
 };
 
@@ -39,6 +39,10 @@ impl RunConfig {
             .build_consensus()
             .expect("build consensus should be OK");
         storage.init_genesis_block(consensus.genesis_block().data());
+
+        // Cleanup any invalid matched blocks from previous runs (e.g., uncle blocks from chain reorgs)
+        log::info!("Cleaning up invalid matched blocks...");
+        storage.cleanup_invalid_matched_blocks();
 
         let pending_txs = Arc::new(RwLock::new(PendingTxs::default()));
         let max_outbound_peers = self.run_env.network.max_outbound_peers;
@@ -69,20 +73,8 @@ impl RunConfig {
             BAD_MESSAGE_ALLOWED_EACH_HOUR,
         ));
         let sync_protocol = SyncProtocol::new(storage.clone(), Arc::clone(&peers));
-        let relay_protocol_v2 = RelayProtocol::new(
-            pending_txs.clone(),
-            Arc::clone(&peers),
-            consensus.clone(),
-            storage.clone(),
-            false,
-        );
-        let relay_protocol_v3 = RelayProtocol::new(
-            pending_txs.clone(),
-            Arc::clone(&peers),
-            consensus.clone(),
-            storage.clone(),
-            true,
-        );
+        let relay_protocol =
+            RelayProtocol::new(pending_txs.clone(), Arc::clone(&peers), storage.clone());
         let light_client: Box<dyn CKBProtocolHandler> = Box::new(LightClientProtocol::new(
             storage.clone(),
             Arc::clone(&peers),
@@ -97,13 +89,8 @@ impl RunConfig {
                 Arc::clone(&network_state),
             ),
             CKBProtocol::new_with_support_protocol(
-                SupportProtocols::RelayV2,
-                Box::new(relay_protocol_v2),
-                Arc::clone(&network_state),
-            ),
-            CKBProtocol::new_with_support_protocol(
                 SupportProtocols::RelayV3,
-                Box::new(relay_protocol_v3),
+                Box::new(relay_protocol),
                 Arc::clone(&network_state),
             ),
             CKBProtocol::new_with_support_protocol(

@@ -9,6 +9,10 @@ mod tests;
 use cli::AppConfig;
 use env_logger::{Builder, Env, Target};
 
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 fn main() -> anyhow::Result<()> {
     let mut builder = Builder::from_env(Env::default());
     builder.target(Target::Stdout);
@@ -16,7 +20,10 @@ fn main() -> anyhow::Result<()> {
         .try_init()
         .expect("env_logger builder init should be ok");
 
-    log::info!("Starting ...");
+    log::info!("Starting CKB Light Client ...");
+    log::info!("Version: {}", cli::binary_version());
+    log::info!("Git Hash: {}", cli::git_hash());
+    log::info!("Built Time: {}", cli::build_time());
 
     AppConfig::load()?.execute()?;
 

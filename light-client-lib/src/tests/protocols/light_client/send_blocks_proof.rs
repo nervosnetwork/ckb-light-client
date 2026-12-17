@@ -34,7 +34,7 @@ async fn peer_state_is_not_found() {
 }
 
 #[tokio::test]
-async fn no_matched_request() {
+async fn unsolicited_reply_without_a_request_is_penalized() {
     let chain = MockChain::new_with_dummy_pow("test-light-client");
     let nc = MockNetworkContext::new(SupportProtocols::LightClient);
 
@@ -58,10 +58,16 @@ async fn no_matched_request() {
     protocol.received(nc.context(), peer_index, data).await;
 
     assert!(nc.banned_since(peer_index, StatusCode::PeerIsNotOnProcess));
+    assert!(protocol
+        .get_peer(&peer_index)
+        .unwrap()
+        .get_blocks_proof_request()
+        .is_none());
+    assert!(nc.sent_messages().borrow().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn last_state_is_changed() {
+async fn changed_last_state_hint_preserves_unattributed_request() {
     let chain = MockChain::new_with_dummy_pow("test-light-client").start();
     let nc = MockNetworkContext::new(SupportProtocols::LightClient);
 
@@ -108,7 +114,12 @@ async fn last_state_is_changed() {
             let last_n_headers = (last_n_blocks_start_number..num)
                 .map(|num| snapshot.get_header_by_number(num).expect("block stored"))
                 .collect::<Vec<_>>();
-            ProveState::new_from_request(prove_request.clone(), Vec::new(), last_n_headers)
+            let genesis = snapshot.get_header_by_number(0).expect("genesis stored");
+            let mut state =
+                ProveState::new_from_request(prove_request.clone(), Vec::new(), last_n_headers);
+            state.work_anchor = Some((0, genesis.hash()));
+            state.proved_headers.push(genesis);
+            state
         };
         let content = chain.build_blocks_proof_content(num, &block_numbers, &[]);
         protocol
@@ -150,12 +161,13 @@ async fn last_state_is_changed() {
         assert!(nc.not_banned(peer_index));
 
         let peer = protocol.get_peer(&peer_index).expect("has peer");
-        assert!(peer.get_blocks_proof_request().is_none());
+        assert!(peer.get_blocks_proof_request().is_some());
+        assert!(nc.sent_messages().borrow().is_empty());
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn unexpected_response() {
+async fn different_hash_set_preserves_request() {
     let chain = MockChain::new_with_dummy_pow("test-light-client").start();
     let nc = MockNetworkContext::new(SupportProtocols::LightClient);
 
@@ -203,7 +215,12 @@ async fn unexpected_response() {
             let last_n_headers = (last_n_blocks_start_number..num)
                 .map(|num| snapshot.get_header_by_number(num).expect("block stored"))
                 .collect::<Vec<_>>();
-            ProveState::new_from_request(prove_request.clone(), Vec::new(), last_n_headers)
+            let genesis = snapshot.get_header_by_number(0).expect("genesis stored");
+            let mut state =
+                ProveState::new_from_request(prove_request.clone(), Vec::new(), last_n_headers);
+            state.work_anchor = Some((0, genesis.hash()));
+            state.proved_headers.push(genesis);
+            state
         };
         let content = chain.build_blocks_proof_content(num, &block_numbers, &[]);
         protocol
@@ -258,6 +275,21 @@ async fn unexpected_response() {
 
         assert!(nc.banned_since(peer_index, StatusCode::UnexpectedResponse));
         assert!(nc.sent_messages().borrow().is_empty());
+        let peer = protocol.get_peer(&peer_index).unwrap();
+        let request = peer
+            .get_blocks_proof_request()
+            .expect("unmatched reply preserves request");
+        assert_eq!(
+            request.last_hash(),
+            snapshot.get_header_by_number(num).unwrap().hash()
+        );
+        assert_eq!(
+            request.block_hashes(),
+            block_numbers
+                .iter()
+                .map(|n| snapshot.get_header_by_number(*n).unwrap().hash().unpack())
+                .collect::<Vec<ckb_types::H256>>()
+        );
     }
 }
 
@@ -311,7 +343,12 @@ async fn get_blocks_with_chunks() {
             let last_n_headers = (last_n_blocks_start_number..num)
                 .map(|num| snapshot.get_header_by_number(num).expect("block stored"))
                 .collect::<Vec<_>>();
-            ProveState::new_from_request(prove_request.clone(), Vec::new(), last_n_headers)
+            let genesis = snapshot.get_header_by_number(0).expect("genesis stored");
+            let mut state =
+                ProveState::new_from_request(prove_request.clone(), Vec::new(), last_n_headers);
+            state.work_anchor = Some((0, genesis.hash()));
+            state.proved_headers.push(genesis);
+            state
         };
         let content = chain.build_blocks_proof_content(num, &block_numbers, &[]);
         protocol
@@ -346,10 +383,34 @@ async fn get_blocks_with_chunks() {
             let headers = headers.iter().map(|h| h.data()).collect::<Vec<_>>();
             let last_number: BlockNumber = last_header.header().raw().number().unpack();
             let proof = chain.build_proof_by_numbers(last_number, &block_numbers);
-            let content = packed::SendBlocksProof::new_builder()
+            let uncles_hashes = headers
+                .iter()
+                .map(|h| {
+                    snapshot
+                        .get_block_by_number(h.raw().number().unpack())
+                        .expect("block stored")
+                        .calc_uncles_hash()
+                })
+                .collect::<Vec<_>>();
+            let extensions = headers
+                .iter()
+                .map(|h| {
+                    packed::BytesOpt::new_builder()
+                        .set(
+                            snapshot
+                                .get_block_by_number(h.raw().number().unpack())
+                                .expect("block stored")
+                                .extension(),
+                        )
+                        .build()
+                })
+                .collect::<Vec<_>>();
+            let content = packed::SendBlocksProofV1::new_builder()
                 .last_header(last_header)
                 .proof(proof)
                 .headers(headers.pack())
+                .blocks_uncles_hash(uncles_hashes.pack())
+                .blocks_extension(extensions)
                 .build();
             packed::LightClientMessage::new_builder()
                 .set(content)
@@ -439,12 +500,78 @@ async fn empty_proof_since_all_blocks_are_missing() {
         returned_headers: block_numbers,
         missing_block_hashes: missing_block_hashes.clone(),
         returned_missing_block_hashes: missing_block_hashes,
+        ..Default::default()
     };
     test_send_blocks_proof(param).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn nonempty_proof_since_all_blocks_are_missing() {
+async fn legacy_proof_with_extension_block_is_rejected() {
+    // Every block mined by the mock chain carries an extension, so a legacy
+    // (v0) message which withholds the V1 fields must be rejected.
+    let last_block_number = 20;
+    let block_numbers = vec![3, 5, 8, 11, 16, 18];
+    let param = TestParameter {
+        last_block_number,
+        block_numbers: block_numbers.clone(),
+        proved_block_numbers: block_numbers.clone(),
+        returned_headers: block_numbers,
+        use_legacy_message: true,
+        expected_status: Some(StatusCode::InvalidProof),
+        ..Default::default()
+    };
+    test_send_blocks_proof(param).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v1_proof_with_incorrect_extension_is_rejected() {
+    let last_block_number = 20;
+    let block_numbers = vec![3, 5, 8, 11, 16, 18];
+    let returned_uncles_hashes = block_numbers
+        .iter()
+        .map(|_| packed::Byte32::zero())
+        .collect::<Vec<_>>();
+    // The headers commit to the real block extensions, but the message
+    // carries different extension bytes, so the V1 extra-hash verification
+    // must reject it.
+    let incorrect_extension = packed::Bytes::new_builder().push(2u8).build();
+    let returned_extensions = block_numbers
+        .iter()
+        .map(|_| {
+            packed::BytesOpt::new_builder()
+                .set(Some(incorrect_extension.clone()))
+                .build()
+        })
+        .collect::<Vec<_>>();
+    let param = TestParameter {
+        last_block_number,
+        block_numbers: block_numbers.clone(),
+        proved_block_numbers: block_numbers.clone(),
+        returned_headers: block_numbers,
+        returned_uncles_hashes: Some(returned_uncles_hashes),
+        returned_extensions: Some(returned_extensions),
+        expected_status: Some(StatusCode::InvalidProof),
+        ..Default::default()
+    };
+    test_send_blocks_proof(param).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rejects_v1_fields_when_all_blocks_are_missing() {
+    let missing_block_hashes = vec![h256!("0x1").pack(), h256!("0x2").pack()];
+    let param = TestParameter {
+        last_block_number: 20,
+        missing_block_hashes: missing_block_hashes.clone(),
+        returned_missing_block_hashes: missing_block_hashes,
+        returned_uncles_hashes: Some(vec![packed::Byte32::default()]),
+        expected_status: Some(StatusCode::MalformedProtocolMessage),
+        ..Default::default()
+    };
+    test_send_blocks_proof(param).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unrequested_header_when_all_blocks_are_missing_preserves_request() {
     let last_block_number = 20;
     let block_numbers = vec![];
     let returned_headers = vec![9];
@@ -456,6 +583,8 @@ async fn nonempty_proof_since_all_blocks_are_missing() {
         returned_headers,
         missing_block_hashes: missing_block_hashes.clone(),
         returned_missing_block_hashes: missing_block_hashes,
+        expect_rejected_preserving_owner: true,
+        ..Default::default()
     };
     test_send_blocks_proof(param).await;
 }
@@ -472,12 +601,13 @@ async fn valid_proof_with_missing_block_hashes() {
         returned_headers: block_numbers,
         missing_block_hashes: missing_block_hashes.clone(),
         returned_missing_block_hashes: missing_block_hashes,
+        ..Default::default()
     };
     test_send_blocks_proof(param).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn invalid_proof_with_insufficient_missing_block_hashes() {
+async fn insufficient_missing_block_hashes_preserve_request() {
     let last_block_number = 20;
     let block_numbers = vec![3, 5, 8, 11, 16, 18];
     let missing_block_hashes = vec![h256!("0x1").pack(), h256!("0x2").pack()];
@@ -489,12 +619,14 @@ async fn invalid_proof_with_insufficient_missing_block_hashes() {
         returned_headers: block_numbers,
         missing_block_hashes,
         returned_missing_block_hashes,
+        expect_rejected_preserving_owner: true,
+        ..Default::default()
     };
     test_send_blocks_proof(param).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn invalid_proof_with_redundant_missing_block_hashes() {
+async fn redundant_missing_block_hashes_preserve_request() {
     let last_block_number = 20;
     let block_numbers = vec![3, 5, 8, 11, 16, 18];
     let missing_block_hashes = vec![h256!("0x1").pack()];
@@ -506,6 +638,8 @@ async fn invalid_proof_with_redundant_missing_block_hashes() {
         returned_headers: block_numbers,
         missing_block_hashes,
         returned_missing_block_hashes,
+        expect_rejected_preserving_owner: true,
+        ..Default::default()
     };
     test_send_blocks_proof(param).await;
 }
@@ -523,6 +657,7 @@ async fn invalid_proof_with_duplicate_missing_block_hashes() {
         returned_headers: block_numbers,
         missing_block_hashes,
         returned_missing_block_hashes,
+        ..Default::default()
     };
     test_send_blocks_proof(param).await;
 }
@@ -558,7 +693,7 @@ async fn invalid_proof_with_redundant_proved_blocks() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn invalid_proof_with_insufficient_returned_headers() {
+async fn insufficient_returned_headers_preserve_request() {
     let last_block_number = 20;
     let block_numbers = vec![3, 5, 8, 11, 16, 18];
     let returned_headers = vec![3, 5, 11, 16, 18];
@@ -567,13 +702,14 @@ async fn invalid_proof_with_insufficient_returned_headers() {
         block_numbers: block_numbers.clone(),
         proved_block_numbers: block_numbers,
         returned_headers,
+        expect_rejected_preserving_owner: true,
         ..Default::default()
     };
     test_send_blocks_proof(param).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn invalid_proof_with_redundant_returned_headers() {
+async fn redundant_returned_headers_preserve_request() {
     let last_block_number = 20;
     let block_numbers = vec![3, 5, 8, 11, 16, 18];
     let returned_headers = vec![3, 5, 7, 8, 11, 16, 18];
@@ -582,6 +718,7 @@ async fn invalid_proof_with_redundant_returned_headers() {
         block_numbers: block_numbers.clone(),
         proved_block_numbers: block_numbers,
         returned_headers,
+        expect_rejected_preserving_owner: true,
         ..Default::default()
     };
     test_send_blocks_proof(param).await;
@@ -610,6 +747,11 @@ struct TestParameter {
     returned_headers: Vec<BlockNumber>,
     missing_block_hashes: Vec<packed::Byte32>,
     returned_missing_block_hashes: Vec<packed::Byte32>,
+    returned_uncles_hashes: Option<Vec<packed::Byte32>>,
+    returned_extensions: Option<Vec<packed::BytesOpt>>,
+    use_legacy_message: bool,
+    expected_status: Option<StatusCode>,
+    expect_rejected_preserving_owner: bool,
 }
 
 async fn test_send_blocks_proof(param: TestParameter) {
@@ -657,7 +799,12 @@ async fn test_send_blocks_proof(param: TestParameter) {
             let last_n_headers = (last_n_blocks_start_number..num)
                 .map(|num| snapshot.get_header_by_number(num).expect("block stored"))
                 .collect::<Vec<_>>();
-            ProveState::new_from_request(prove_request.clone(), Vec::new(), last_n_headers)
+            let genesis = snapshot.get_header_by_number(0).expect("genesis stored");
+            let mut state =
+                ProveState::new_from_request(prove_request.clone(), Vec::new(), last_n_headers);
+            state.work_anchor = Some((0, genesis.hash()));
+            state.proved_headers.push(genesis);
+            state
         };
         let content = chain.build_blocks_proof_content(
             num,
@@ -689,8 +836,7 @@ async fn test_send_blocks_proof(param: TestParameter) {
         let headers = param
             .returned_headers
             .iter()
-            .map(|n| *n as BlockNumber)
-            .map(|n| snapshot.get_header_by_number(n).expect("block stored"))
+            .map(|n| snapshot.get_header_by_number(*n).expect("block stored"))
             .collect::<Vec<_>>();
         let block_hashes = headers.iter().map(|h| h.hash()).collect::<Vec<_>>().pack();
         let data = {
@@ -701,23 +847,104 @@ async fn test_send_blocks_proof(param: TestParameter) {
             if param.proved_block_numbers == all_block_numbers {
                 assert!(proof.is_empty());
             }
-            let content = packed::SendBlocksProof::new_builder()
-                .last_header(last_header)
-                .proof(proof)
-                .headers(headers.pack())
-                .missing_block_hashes(param.returned_missing_block_hashes.clone().pack())
-                .build();
-            packed::LightClientMessage::new_builder()
-                .set(content)
-                .build()
+            let content = if param.use_legacy_message {
+                // A legacy (v0) message which withholds the V1 fields. Only
+                // valid for blocks committing to no uncles/extensions.
+                let content = packed::SendBlocksProof::new_builder()
+                    .last_header(last_header)
+                    .proof(proof)
+                    .headers(headers.pack())
+                    .missing_block_hashes(param.returned_missing_block_hashes.clone().pack())
+                    .build();
+                packed::LightClientMessage::new_builder()
+                    .set(content)
+                    .build()
+            } else if let Some(uncles_hashes) = &param.returned_uncles_hashes {
+                // A V1 message with explicitly crafted uncles/extensions.
+                let mut builder = packed::SendBlocksProofV1::new_builder()
+                    .last_header(last_header)
+                    .proof(proof)
+                    .headers(headers.pack())
+                    .missing_block_hashes(param.returned_missing_block_hashes.clone().pack())
+                    .blocks_uncles_hash(uncles_hashes.to_owned().pack());
+                if let Some(extensions) = &param.returned_extensions {
+                    let extensions = packed::BytesOptVec::new_builder()
+                        .set(extensions.clone())
+                        .build();
+                    builder = builder.blocks_extension(extensions);
+                }
+                let content = builder.build();
+                packed::LightClientMessage::new_builder()
+                    .set(content)
+                    .build()
+            } else {
+                // A V1 message carrying the real uncles hashes and extensions
+                // from the snapshot, like an honest server would send.
+                let uncles_hashes = headers
+                    .iter()
+                    .map(|h| {
+                        snapshot
+                            .get_block_by_number(h.raw().number().unpack())
+                            .expect("block stored")
+                            .calc_uncles_hash()
+                    })
+                    .collect::<Vec<_>>();
+                let extensions = headers
+                    .iter()
+                    .map(|h| {
+                        packed::BytesOpt::new_builder()
+                            .set(
+                                snapshot
+                                    .get_block_by_number(h.raw().number().unpack())
+                                    .expect("block stored")
+                                    .extension(),
+                            )
+                            .build()
+                    })
+                    .collect::<Vec<_>>();
+                let content = packed::SendBlocksProofV1::new_builder()
+                    .last_header(last_header)
+                    .proof(proof)
+                    .headers(headers.pack())
+                    .missing_block_hashes(param.returned_missing_block_hashes.clone().pack())
+                    .blocks_uncles_hash(uncles_hashes.pack())
+                    .blocks_extension(extensions)
+                    .build();
+                packed::LightClientMessage::new_builder()
+                    .set(content)
+                    .build()
+            };
+            content
         }
         .as_bytes();
 
         assert!(nc.sent_messages().borrow().is_empty());
 
+        let request_before = protocol
+            .get_peer(&peer_index)
+            .unwrap()
+            .get_blocks_proof_request()
+            .unwrap()
+            .clone();
         protocol.received(nc.context(), peer_index, data).await;
 
-        if param.block_numbers == param.proved_block_numbers
+        if param.expect_rejected_preserving_owner {
+            assert!(nc.banned_since(peer_index, StatusCode::UnexpectedResponse));
+            assert!(nc.sent_messages().borrow().is_empty());
+            let peer = protocol.get_peer(&peer_index).unwrap();
+            let request = peer
+                .get_blocks_proof_request()
+                .expect("unmatched reply preserves request");
+            assert_eq!(request.last_hash(), request_before.last_hash());
+            assert_eq!(request.block_hashes(), request_before.block_hashes());
+            assert_eq!(
+                request.should_get_blocks(),
+                request_before.should_get_blocks()
+            );
+        } else if let Some(expected_status) = param.expected_status {
+            assert!(nc.banned_since(peer_index, expected_status));
+            assert!(nc.sent_messages().borrow().is_empty());
+        } else if param.block_numbers == param.proved_block_numbers
             && param.block_numbers == param.returned_headers
             && param.missing_block_hashes == param.returned_missing_block_hashes
         {

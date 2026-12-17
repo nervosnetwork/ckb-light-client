@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use ckb_network::{
     async_trait, bytes::Bytes as P2pBytes, Behaviour, CKBProtocolContext, Error, Peer, PeerIndex,
-    ProtocolId, SupportProtocols, TargetSession,
+    ProtocolId, SessionId, SupportProtocols, TargetSession,
 };
 
 use crate::protocols::{Status, StatusCode};
@@ -15,7 +15,9 @@ use crate::protocols::{Status, StatusCode};
 struct MockProtocolContext {
     protocol: SupportProtocols,
     sent_messages: RefCell<Vec<(ProtocolId, PeerIndex, P2pBytes)>>,
+    send_failures: RefCell<usize>,
     banned_peers: RefCell<Vec<(PeerIndex, Duration, String)>>,
+    disconnected_peers: RefCell<Vec<PeerIndex>>,
     connected_peers: RefCell<HashSet<PeerIndex>>,
 }
 
@@ -32,7 +34,9 @@ impl MockProtocolContext {
         Self {
             protocol,
             sent_messages: Default::default(),
+            send_failures: Default::default(),
             banned_peers: Default::default(),
+            disconnected_peers: Default::default(),
             connected_peers: Default::default(),
         }
     }
@@ -47,6 +51,10 @@ impl MockNetworkContext {
 
     pub(crate) fn sent_messages(&self) -> &RefCell<Vec<(ProtocolId, PeerIndex, P2pBytes)>> {
         &self.inner.sent_messages
+    }
+
+    pub(crate) fn fail_next_send(&self) {
+        *self.inner.send_failures.borrow_mut() += 1;
     }
 
     fn banned_peers(&self) -> &RefCell<Vec<(PeerIndex, Duration, String)>> {
@@ -89,6 +97,11 @@ impl MockNetworkContext {
 
     pub(crate) fn context(&self) -> Arc<dyn CKBProtocolContext + Sync> {
         Arc::clone(&self.inner) as Arc<dyn CKBProtocolContext + Sync>
+    }
+
+    // The harness delivers these transport events to the real protocol callback.
+    pub(crate) fn take_disconnects(&self) -> Vec<PeerIndex> {
+        std::mem::take(&mut *self.inner.disconnected_peers.borrow_mut())
     }
 }
 
@@ -186,6 +199,11 @@ impl CKBProtocolContext for MockProtocolContext {
         peer_index: PeerIndex,
         data: P2pBytes,
     ) -> Result<(), Error> {
+        let mut send_failures = self.send_failures.borrow_mut();
+        if *send_failures != 0 {
+            *send_failures -= 1;
+            return Err(std::io::Error::other("mock send failure").into());
+        }
         self.sent_messages
             .borrow_mut()
             .push((proto_id, peer_index, data));
@@ -200,6 +218,7 @@ impl CKBProtocolContext for MockProtocolContext {
         unimplemented!();
     }
     fn disconnect(&self, peer_index: PeerIndex, _message: &str) -> Result<(), Error> {
+        self.disconnected_peers.borrow_mut().push(peer_index);
         self.connected_peers.borrow_mut().remove(&peer_index);
         Ok(())
     }
@@ -223,8 +242,7 @@ impl CKBProtocolContext for MockProtocolContext {
     fn protocol_id(&self) -> ProtocolId {
         self.protocol.protocol_id()
     }
-
-    fn ckb2023(&self) -> bool {
-        unimplemented!();
+    fn full_relay_connected_peers(&self) -> Vec<SessionId> {
+        Vec::new()
     }
 }

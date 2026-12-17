@@ -1,8 +1,9 @@
 use super::{components, BAD_MESSAGE_BAN_TIME};
 use crate::protocols::{Peers, Status, StatusCode};
-use crate::storage::Storage;
-use crate::types::RwLock;
-use crate::utils::network::prove_or_download_matched_blocks;
+use crate::storage::{LightClientStorage, Storage};
+use crate::types::{Duration, Instant, RwLock};
+use crate::utils::network::{prove_or_download_matched_blocks, restore_matched_cache};
+use crate::{read_lock, write_lock};
 use ckb_constant::sync::INIT_BLOCKS_IN_TRANSIT_PER_PEER;
 use ckb_network::{
     async_trait, bytes::Bytes, BoxedCKBProtocolContext, CKBProtocolHandler, PeerIndex,
@@ -12,11 +13,7 @@ use golomb_coded_set::{GCSFilterReader, SipHasher24Builder, M, P};
 use log::{debug, info, log_enabled, trace, warn, Level};
 use rand::seq::SliceRandom as _;
 use std::io::Cursor;
-#[cfg(not(target_arch = "wasm32"))]
-use std::time::Instant;
-use std::{sync::Arc, time::Duration};
-#[cfg(target_arch = "wasm32")]
-use web_time::Instant;
+use std::sync::Arc;
 
 pub(crate) const GET_BLOCK_FILTERS_TOKEN: u64 = 0;
 pub(crate) const GET_BLOCK_FILTER_HASHES_TOKEN: u64 = 1;
@@ -47,68 +44,77 @@ impl FilterProtocol {
         &self,
         block_filters: packed::BlockFilters,
         limit: usize,
-    ) -> Vec<packed::Byte32> {
+    ) -> Result<Vec<packed::Byte32>, Status> {
+        Ok(self
+            .check_filter_positions(block_filters, limit)?
+            .into_iter()
+            .map(|(_, hash)| hash)
+            .collect())
+    }
+
+    pub(crate) fn check_filter_positions(
+        &self,
+        block_filters: packed::BlockFilters,
+        limit: usize,
+    ) -> Result<Vec<(u64, packed::Byte32)>, Status> {
         let start_number: BlockNumber = block_filters.start_number().unpack();
         let reader = GCSFilterReader::new(SipHasher24Builder::new(0, 0), M, P);
         let script_hashes = self
             .storage
             .get_scripts_hash(start_number + limit as BlockNumber);
-        block_filters
-            .filters()
-            .into_iter()
-            .take(limit)
-            .enumerate()
-            .filter_map(|(index, block_filter)| {
-                let mut input = Cursor::new(block_filter.raw_data());
-                if reader
-                    .match_any(&mut input, &mut script_hashes.iter().map(|v| v.as_slice()))
-                    .expect("GCSFilterReader#match_any should be ok")
-                {
-                    let block_hash = block_filters
-                        .block_hashes()
-                        .get(index)
-                        .expect("checked index");
-                    info!("check_filters_data matched, block_hash: {:#x}", block_hash);
-                    Some(block_hash)
-                } else {
-                    trace!(
-                        "check_filters_data not matched, block_hash: {:#x}",
-                        block_filters.block_hashes().get(index).expect("msg")
-                    );
-                    None
+        let mut matched = Vec::new();
+        for (index, block_filter) in block_filters.filters().into_iter().take(limit).enumerate() {
+            let mut input = Cursor::new(block_filter.raw_data());
+            let is_match = reader
+                .match_any(&mut input, &mut script_hashes.iter().map(|v| v.as_slice()))
+                .map_err(|e| {
+                    let errmsg = format!("GCSFilterReader#match_any failed: {}", e);
+                    StatusCode::MalformedProtocolMessage.with_context(errmsg)
+                })?;
+            if is_match {
+                let block_hash = match block_filters.block_hashes().get(index) {
+                    Some(h) => h,
+                    None => {
+                        let errmsg = format!(
+                            "block_hashes index {} out of bounds (len: {})",
+                            index,
+                            block_filters.block_hashes().len()
+                        );
+                        return Err(StatusCode::MalformedProtocolMessage.with_context(errmsg));
+                    }
+                };
+                info!("check_filters_data matched, block_hash: {:#x}", block_hash);
+                matched.push((start_number + index as u64, block_hash));
+            } else {
+                match block_filters.block_hashes().get(index) {
+                    Some(h) => trace!("check_filters_data not matched, block_hash: {:#x}", h),
+                    None => {
+                        let errmsg = format!(
+                            "block_hashes index {} out of bounds (len: {})",
+                            index,
+                            block_filters.block_hashes().len()
+                        );
+                        return Err(StatusCode::MalformedProtocolMessage.with_context(errmsg));
+                    }
                 }
-            })
-            .collect()
+            }
+        }
+        Ok(matched)
     }
 
     async fn should_ask(&self, immediately: bool) -> bool {
-        #[cfg(target_arch = "wasm32")]
-        let result = !self.storage.is_filter_scripts_empty()
+        let last_ask = read_lock!(self.last_ask_time);
+        !self.storage.is_filter_scripts_empty()
             && (immediately
-                || self.last_ask_time.read().await.is_none()
-                || self.last_ask_time.read().await.unwrap().elapsed() > GET_BLOCK_FILTERS_TIMEOUT);
-        #[cfg(not(target_arch = "wasm32"))]
-        let result = !self.storage.is_filter_scripts_empty()
-            && (immediately
-                || self.last_ask_time.read().unwrap().is_none()
-                || self.last_ask_time.read().unwrap().unwrap().elapsed()
-                    > GET_BLOCK_FILTERS_TIMEOUT);
-
-        result
+                || last_ask.is_none()
+                || last_ask.unwrap().elapsed() > GET_BLOCK_FILTERS_TIMEOUT)
     }
-    #[cfg(target_arch = "wasm32")]
     pub async fn update_min_filtered_block_number(&self, block_number: BlockNumber) {
         self.storage.update_min_filtered_block_number(block_number);
         self.peers
             .update_min_filtered_block_number(block_number)
             .await;
-        self.last_ask_time.write().await.replace(Instant::now());
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn update_min_filtered_block_number(&self, block_number: BlockNumber) {
-        self.storage.update_min_filtered_block_number(block_number);
-        self.peers.update_min_filtered_block_number(block_number);
-        self.last_ask_time.write().unwrap().replace(Instant::now());
+        write_lock!(self.last_ask_time).replace(Instant::now());
     }
     pub(crate) async fn try_send_get_block_filters(
         &self,
@@ -129,12 +135,8 @@ impl FilterProtocol {
             let finalized_check_point_number = self
                 .peers
                 .calc_check_point_number(finalized_check_point_index);
-            #[cfg(target_arch = "wasm32")]
             let (cached_check_point_index, cached_hashes) =
                 self.peers.get_cached_block_filter_hashes().await;
-            #[cfg(not(target_arch = "wasm32"))]
-            let (cached_check_point_index, cached_hashes) =
-                self.peers.get_cached_block_filter_hashes();
 
             let cached_check_point_number =
                 self.peers.calc_check_point_number(cached_check_point_index);
@@ -165,25 +167,73 @@ impl FilterProtocol {
             debug!("found best proved peer {}", peer);
 
             let mut matched_blocks = self.peers.matched_blocks().write().await;
-            if let Some((db_start_number, blocks_count, db_blocks)) =
-                self.storage.get_earliest_matched_blocks()
-            {
+            match crate::storage::canonical::coverage::prepare(&self.storage) {
+                Ok(true) => {
+                    self.peers.clear_matched_blocks(&mut matched_blocks);
+                    let rewind = self.storage.get_min_filtered_block_number();
+                    self.peers.update_min_filtered_block_number(rewind).await;
+                    self.send_get_block_filters(nc, *peer, rewind + 1);
+                    return;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    warn!("filter recheck paused: {error}");
+                    return;
+                }
+            }
+            if let Some(db_matched_blocks) = self.storage.get_earliest_matched_blocks() {
                 debug!(
                     "try recover matched blocks from storage, start_number={}, \
                              blocks_count={}, matched_count: {}",
-                    db_start_number,
-                    blocks_count,
+                    db_matched_blocks.start_number,
+                    db_matched_blocks.blocks_count,
                     matched_blocks.len(),
                 );
-                let option = matched_blocks.is_empty();
+                let option =
+                    match restore_matched_cache(&self.storage, &self.peers, &mut matched_blocks) {
+                        Ok(restored) => restored,
+                        Err(error) => {
+                            warn!("matched cache restore failed: {error}");
+                            return;
+                        }
+                    };
+
+                if self.should_ask(false).await
+                    && self
+                        .peers
+                        .matched_hash_unavailable(&self.storage.get_tip_header(), &matched_blocks)
+                {
+                    if let Err(error) = crate::storage::canonical::coverage::recheck(
+                        &self.storage,
+                        db_matched_blocks.start_number,
+                    ) {
+                        warn!("unavailable filter match recheck paused: {error}");
+                        return;
+                    }
+                    self.peers.clear_matched_blocks(&mut matched_blocks);
+                    let rewind = self.storage.get_min_filtered_block_number();
+                    self.update_min_filtered_block_number(rewind).await;
+                    self.send_get_block_filters(nc, *peer, rewind + 1);
+                    return;
+                }
 
                 if option {
-                    // recover matched blocks from storage
-                    self.peers
-                        .add_matched_blocks(&mut matched_blocks, db_blocks);
+                    debug!("matched_blocks is empty");
+
+                    // A peer miss is not evidence that verified filter coverage
+                    // is complete. Restore every persisted match, including misses.
+                    self.peers.add_matched_blocks(
+                        &mut matched_blocks,
+                        crate::storage::canonical::coverage::restorable_blocks(
+                            &self.storage,
+                            &db_matched_blocks,
+                        )
+                        .expect("restore verified filter positions"),
+                    );
                     let tip_header = self.storage.get_tip_header();
                     prove_or_download_matched_blocks(
                         Arc::clone(&self.peers),
+                        &self.storage,
                         &tip_header,
                         &matched_blocks,
                         nc.as_ref(),
@@ -196,6 +246,11 @@ impl FilterProtocol {
                         );
                         self.send_get_block_filters(nc, *peer, start_number);
                     }
+                } else {
+                    debug!("matched blocks are not empty:");
+                    matched_blocks.iter().for_each(|matched_block| {
+                        debug!("matched_block: {}, {:?}", matched_block.0, matched_block.1);
+                    });
                 }
             } else if self.should_ask(immediately).await && could_ask_more {
                 debug!(
@@ -213,19 +268,12 @@ impl FilterProtocol {
 
     pub(crate) async fn try_send_get_block_filter_hashes(&self, nc: BoxedCKBProtocolContext) {
         let min_filtered_block_number = self.storage.get_min_filtered_block_number();
-        #[cfg(target_arch = "wasm32")]
         self.peers
             .update_min_filtered_block_number(min_filtered_block_number)
             .await;
-        #[cfg(not(target_arch = "wasm32"))]
-        self.peers
-            .update_min_filtered_block_number(min_filtered_block_number);
 
         let finalized_check_point_index = self.storage.get_max_check_point_index();
-        #[cfg(target_arch = "wasm32")]
         let cached_check_point_index = self.peers.get_cached_block_filter_hashes().await.0;
-        #[cfg(not(target_arch = "wasm32"))]
-        let cached_check_point_index = self.peers.get_cached_block_filter_hashes().0;
 
         if let Some(start_number) = self
             .peers
@@ -291,13 +339,12 @@ impl FilterProtocol {
         peer: PeerIndex,
         start_number: BlockNumber,
     ) {
-        trace!(
+        debug!(
             "request block filter from peer {}, starts at {}",
-            peer,
-            start_number
+            peer, start_number
         );
         let content = packed::GetBlockFilters::new_builder()
-            .start_number(start_number.pack())
+            .start_number(start_number)
             .build();
         let message = packed::BlockFilterMessage::new_builder()
             .set(content)
@@ -320,7 +367,7 @@ impl FilterProtocol {
             start_number
         );
         let content = packed::GetBlockFilterHashes::new_builder()
-            .start_number(start_number.pack())
+            .start_number(start_number)
             .build();
         let message = packed::BlockFilterMessage::new_builder()
             .set(content)
@@ -343,7 +390,7 @@ impl FilterProtocol {
             start_number
         );
         let content = packed::GetBlockFilterCheckPoints::new_builder()
-            .start_number(start_number.pack())
+            .start_number(start_number)
             .build();
         let message = packed::BlockFilterMessage::new_builder()
             .set(content)

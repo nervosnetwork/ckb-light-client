@@ -15,10 +15,22 @@ use ckb_types::{
     H256,
 };
 
+mod backend;
+pub(crate) mod canonical;
 mod db;
+mod storage_trait;
+
+// Re-export storage backend trait (low-level KV operations)
+pub use backend::{BatchWriter, FilterMapFn, StorageBackend, TakeWhileFn};
+
+// Re-export storage trait (high-level business logic)
+pub use storage_trait::LightClientStorage;
+
+// Re-export iterator types from db module
+pub use db::{IteratorDirection, IteratorStart, KVPair};
 
 #[cfg(target_arch = "wasm32")]
-pub use db::{Batch, CursorDirection, Storage};
+pub use db::{Batch, Storage};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use db::{Batch, Storage};
@@ -31,6 +43,7 @@ use crate::{
 pub const LAST_STATE_KEY: &str = "LAST_STATE";
 const GENESIS_BLOCK_KEY: &str = "GENESIS_BLOCK";
 const FILTER_SCRIPTS_KEY: &str = "FILTER_SCRIPTS";
+const FILTER_SCRIPT_STARTS_KEY: &str = "FILTER_SCRIPT_STARTS_V1:";
 const MATCHED_FILTER_BLOCKS_KEY: &str = "MATCHED_BLOCKS";
 const MIN_FILTERED_BLOCK_NUMBER: &str = "MIN_FILTERED_NUMBER";
 const LAST_N_HEADERS_KEY: &str = "LAST_N_HEADERS";
@@ -57,16 +70,32 @@ pub struct ScriptStatus {
     pub block_number: BlockNumber,
 }
 
+/// Represents a single matched block in a range
+#[derive(Debug, Clone)]
+pub struct MatchedBlock {
+    /// The block hash
+    pub hash: Byte32,
+    /// Whether this block has been proved
+    pub proved: bool,
+}
+
+/// Represents a range of matched blocks
+#[derive(Debug, Clone)]
+pub struct MatchedBlocks {
+    /// The starting block number of this range
+    pub start_number: u64,
+    /// Total number of blocks in the range
+    pub blocks_count: u64,
+    /// List of matched blocks with their proved status
+    pub blocks: Vec<MatchedBlock>,
+}
+
+#[derive(Default)]
 pub enum SetScriptsCommand {
+    #[default]
     All,
     Partial,
     Delete,
-}
-
-impl Default for SetScriptsCommand {
-    fn default() -> Self {
-        Self::All
-    }
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -150,17 +179,23 @@ impl StorageWithChainData {
     pub fn add_fetch_tx(&self, tx_hash: H256, timestamp: u64) {
         self.peers.add_fetch_tx(tx_hash.pack(), timestamp);
     }
-}
-#[cfg(target_arch = "wasm32")]
-impl CellProvider for StorageWithChainData {
-    fn cell(&self, out_point: &OutPoint, eager_load: bool) -> CellStatus {
-        match self.storage.cell(out_point, eager_load) {
-            CellStatus::Live(cell_meta) => CellStatus::Live(cell_meta),
-            _ => {
-                // Safe to call blocking_read() here, CellProvider::cell will only be called from sync APIs
-                if let Some((tx, _, _)) = self.pending_txs.blocking_read().get(&out_point.tx_hash())
-                {
-                    if let Some(cell_output) = tx.raw().outputs().get(out_point.index().unpack()) {
+
+    /// Helper method to get cell from pending transactions
+    /// Centralizes the logic that was duplicated across platform-specific CellProvider impls
+    fn cell_from_pending_txs(&self, out_point: &OutPoint) -> Option<CellMeta> {
+        // Platform-specific lock access
+        #[cfg(target_arch = "wasm32")]
+        let pending_txs = self.pending_txs.blocking_read();
+        #[cfg(not(target_arch = "wasm32"))]
+        let pending_txs = self.pending_txs.read().expect("poisoned");
+
+        pending_txs
+            .get(&out_point.tx_hash())
+            .and_then(|(tx, _, _)| {
+                tx.raw()
+                    .outputs()
+                    .get(out_point.index().unpack())
+                    .map(|cell_output| {
                         let output_data = tx
                             .raw()
                             .outputs_data()
@@ -168,22 +203,32 @@ impl CellProvider for StorageWithChainData {
                             .expect("output_data's index should be same as output")
                             .raw_data();
                         let output_data_data_hash = CellOutput::calc_data_hash(&output_data);
-                        return CellStatus::Live(CellMeta {
+                        CellMeta {
                             out_point: out_point.clone(),
                             cell_output,
                             transaction_info: None,
                             data_bytes: output_data.len() as u64,
                             mem_cell_data: Some(output_data),
                             mem_cell_data_hash: Some(output_data_data_hash),
-                        });
-                    }
-                }
-                CellStatus::Unknown
-            }
+                        }
+                    })
+            })
+    }
+}
+
+impl CellProvider for StorageWithChainData {
+    fn cell(&self, out_point: &OutPoint, eager_load: bool) -> CellStatus {
+        match self.storage.cell(out_point, eager_load) {
+            CellStatus::Live(cell_meta) => CellStatus::Live(cell_meta),
+            _ => self
+                .cell_from_pending_txs(out_point)
+                .map(CellStatus::Live)
+                .unwrap_or(CellStatus::Unknown),
         }
     }
 }
-#[cfg(target_arch = "wasm32")]
+
+// Cell data is loaded eagerly in CellProvider::cell(), so these methods are never called
 impl CellDataProvider for StorageWithChainData {
     fn get_cell_data(&self, _out_point: &OutPoint) -> Option<Bytes> {
         unreachable!()
@@ -194,58 +239,32 @@ impl CellDataProvider for StorageWithChainData {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-impl CellDataProvider for StorageWithChainData {
-    fn get_cell_data(&self, out_point: &OutPoint) -> Option<Bytes> {
-        self.storage.get_cell_data(out_point)
-    }
-
-    fn get_cell_data_hash(&self, out_point: &OutPoint) -> Option<Byte32> {
-        self.storage.get_cell_data_hash(out_point)
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl CellProvider for StorageWithChainData {
-    fn cell(&self, out_point: &OutPoint, eager_load: bool) -> CellStatus {
-        match self.storage.cell(out_point, eager_load) {
-            CellStatus::Live(cell_meta) => CellStatus::Live(cell_meta),
-            _ => {
-                if let Some((tx, _, _)) = self
-                    .pending_txs
-                    .read()
-                    .expect("poisoned")
-                    .get(&out_point.tx_hash())
-                {
-                    if let Some(cell_output) = tx.raw().outputs().get(out_point.index().unpack()) {
-                        let output_data = tx
-                            .raw()
-                            .outputs_data()
-                            .get(out_point.index().unpack())
-                            .expect("output_data's index should be same as output")
-                            .raw_data();
-                        let output_data_data_hash = CellOutput::calc_data_hash(&output_data);
-                        return CellStatus::Live(CellMeta {
-                            out_point: out_point.clone(),
-                            cell_output,
-                            transaction_info: None,
-                            data_bytes: output_data.len() as u64,
-                            mem_cell_data: Some(output_data),
-                            mem_cell_data_hash: Some(output_data_data_hash),
-                        });
-                    }
-                }
-                CellStatus::Unknown
-            }
-        }
+impl StorageWithChainData {
+    /// Historical availability, including headers retained in verified peer state.
+    pub(crate) fn get_cached_header(&self, hash: &Byte32) -> Option<HeaderView> {
+        LightClientStorage::get_header(&self.storage, hash)
+            .or_else(|| self.peers.find_header_in_proved_state(hash))
     }
 }
 
 impl HeaderProvider for StorageWithChainData {
     fn get_header(&self, hash: &Byte32) -> Option<HeaderView> {
-        self.storage
-            .get_header(hash)
-            .or_else(|| self.peers.find_header_in_proved_state(hash))
+        let header = self.get_cached_header(hash)?;
+        match canonical::anchor_current(&self.storage, &header.data()) {
+            Ok(true) => Some(header),
+            Ok(false) => {
+                // Cached historical bytes cannot satisfy a resolver dependency.
+                // Reuse the ordinary proof queue instead of leaving cached legacy
+                // headers impossible to recover through normal verification.
+                let info = self.peers.get_header_fetch_info(hash);
+                if info.is_none() || info.is_some_and(|(_, _, missing)| missing) {
+                    self.peers
+                        .add_fetch_header(hash.clone(), ckb_systemtime::unix_time_as_millis());
+                }
+                None
+            }
+            Err(_) => None,
+        }
     }
 }
 
@@ -434,21 +453,8 @@ fn append_key(
 }
 
 fn parse_matched_blocks(data: &[u8]) -> (u64, Vec<(Byte32, bool)>) {
-    let mut u64_bytes = [0u8; 8];
-    u64_bytes.copy_from_slice(&data[0..8]);
-    let blocks_count = u64::from_le_bytes(u64_bytes);
-    assert!((data.len() - 8) % 33 == 0);
-    let matched_len = (data.len() - 8) / 33;
-    let matched_blocks = (0..matched_len)
-        .map(|i| {
-            let offset = 8 + i * 33;
-            let part = &data[offset..offset + 32];
-            let hash = packed::Byte32Reader::from_slice_should_be_ok(part).to_entity();
-            let proved = data[offset + 32] == 1;
-            (hash, proved)
-        })
-        .collect::<Vec<_>>();
-    (blocks_count, matched_blocks)
+    let range = canonical::coverage::decode(data).expect("stored pending coverage");
+    (range.count, range.blocks)
 }
 
 // a helper fn extracts script fields raw data
