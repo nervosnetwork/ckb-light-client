@@ -230,7 +230,8 @@ where
             DbCommandRequest::Iterator { .. }
             | DbCommandRequest::IteratorKey { .. }
             | DbCommandRequest::CheckedIterator { .. }
-            | DbCommandRequest::LegacyIterator { .. } => TransactionMode::ReadOnly,
+            | DbCommandRequest::LegacyIterator { .. }
+            | DbCommandRequest::GetRecordCount { .. } => TransactionMode::ReadOnly,
             DbCommandRequest::Read { .. } => TransactionMode::ReadOnly,
             DbCommandRequest::Put { .. } | DbCommandRequest::Delete { .. } => {
                 TransactionMode::ReadWrite
@@ -251,6 +252,26 @@ where
     let checked = !matches!(cmd, DbCommandRequest::LegacyIterator { .. });
     let result = match cmd {
         DbCommandRequest::Batch { .. } => unreachable!(),
+        DbCommandRequest::GetRecordCount { prefix } => {
+            let lower_bound = serde_wasm_bindgen::to_value(&prefix)
+                .map_err(|e| anyhow!("Unable to convert prefix to JsValue: {:?}", e))?;
+            let upper_bound = {
+                let mut upper_bound = prefix.clone();
+                upper_bound.push(255);
+                serde_wasm_bindgen::to_value(&upper_bound)
+                    .map_err(|e| anyhow!("Unable to convert prefix to JsValue: {:?}", e))?
+            };
+            let range = KeyRange::bound(&lower_bound, &upper_bound, Some(false), Some(false))
+                .map_err(|e| anyhow!("Unable to create key range: {:?}", e))?;
+            let count = store
+                .count(Some(idb::Query::KeyRange(range)))
+                .map_err(|e| anyhow!("Unable to create query store size request: {}", e))?
+                .await
+                .map_err(|e| anyhow!("Unable to get store size: {}", e))?;
+            DbCommandResponse::GetRecordCount {
+                count: count as usize,
+            }
+        }
         DbCommandRequest::Read { keys } => {
             let mut res = Vec::new();
             for key in keys {

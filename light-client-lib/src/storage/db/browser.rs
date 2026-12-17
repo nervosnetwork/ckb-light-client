@@ -2,7 +2,7 @@ use std::{cell::RefCell, path::Path, sync::atomic::AtomicBool};
 
 use super::super::backend::{BatchWriter, FilterMapFn, StorageBackend, TakeWhileFn};
 use super::super::storage_trait::LightClientStorage;
-use super::super::Byte32;
+use super::super::{Byte32, KeyPrefix};
 use super::iterator::{IteratorDirection, IteratorStart, KVPair};
 use anyhow::{anyhow, bail, Context};
 
@@ -16,7 +16,7 @@ use ckb_types::{
 };
 use light_client_db_common::{
     read_command_payload, write_command_with_payload, BatchOperation, DbCommandRequest,
-    DbCommandResponse, InputCommand, OutputCommand,
+    DbCommandResponse, GetRecordCountType, InputCommand, OutputCommand,
 };
 
 use log::debug;
@@ -45,6 +45,9 @@ enum CommandRequestWithTakeWhileAndFilterMap {
         filter_map: FilterMapFn,
         limit: usize,
         checked: bool,
+    },
+    GetRecordCount {
+        prefix: Vec<u8>,
     },
 }
 
@@ -159,6 +162,9 @@ impl CommunicationChannel {
             }
             CommandRequestWithTakeWhileAndFilterMap::Batch { operations } => {
                 (DbCommandRequest::Batch { operations }, None, None)
+            }
+            CommandRequestWithTakeWhileAndFilterMap::GetRecordCount { prefix } => {
+                (DbCommandRequest::GetRecordCount { prefix }, None, None)
             }
             CommandRequestWithTakeWhileAndFilterMap::Iterator {
                 start,
@@ -299,6 +305,32 @@ impl Storage {
             DB_INITIALIZED.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         Self { channel: chan }
+    }
+
+    /// Count records of the given type in the store.
+    pub fn get_store_record_count(&self, record_type: GetRecordCountType) -> Result<usize> {
+        let prefix = match record_type {
+            GetRecordCountType::All => vec![],
+            GetRecordCountType::Transaction => vec![KeyPrefix::TxHash as u8],
+            GetRecordCountType::CellLockScript => vec![KeyPrefix::CellLockScript as u8],
+            GetRecordCountType::CellTypeScript => vec![KeyPrefix::CellTypeScript as u8],
+            GetRecordCountType::TxLockScript => vec![KeyPrefix::TxLockScript as u8],
+            GetRecordCountType::TxTypeScript => vec![KeyPrefix::TxTypeScript as u8],
+            GetRecordCountType::BlockByHash => vec![KeyPrefix::BlockHash as u8],
+            GetRecordCountType::BlockByNumber => vec![KeyPrefix::BlockNumber as u8],
+            GetRecordCountType::CheckPointIndex => vec![KeyPrefix::CheckPointIndex as u8],
+            GetRecordCountType::Meta => vec![KeyPrefix::Meta as u8],
+        };
+        match self
+            .channel
+            .dispatch_database_command(CommandRequestWithTakeWhileAndFilterMap::GetRecordCount {
+                prefix,
+            })
+            .map_err(|e| Error::Indexdb(format!("{:?}", e)))?
+        {
+            DbCommandResponse::GetRecordCount { count } => Ok(count),
+            _ => Err(Error::Indexdb("invalid record count response".into())),
+        }
     }
 
     pub fn get<K: AsRef<[u8]>>(&self, key: K) -> Result<Option<Vec<u8>>> {

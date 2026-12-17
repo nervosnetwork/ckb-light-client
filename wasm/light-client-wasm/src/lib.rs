@@ -21,6 +21,7 @@ use ckb_light_client_lib::{
     storage::{LightClientStorage, Storage, StorageWithChainData},
     types::RunEnv,
 };
+use light_client_db_common::GetRecordCountType;
 use log::debug;
 use serde::{Deserialize, Serialize};
 use serde_wasm_bindgen::Serializer;
@@ -474,6 +475,16 @@ pub fn get_transaction(tx_hash: &str) -> Result<JsValue, JsValue> {
     Ok(get_chain_service()
         .get_transaction(&tx_hash)
         .serialize(&SERIALIZER)?)
+}
+
+#[wasm_bindgen]
+pub fn get_store_record_count(record_type: JsValue) -> Result<usize, JsValue> {
+    let record_type: GetRecordCountType = serde_wasm_bindgen::from_value(record_type)
+        .map_err(|e| format!("Invalid record type: {}", e))?;
+    let swc = STORAGE_WITH_DATA.get().unwrap();
+    swc.storage()
+        .get_store_record_count(record_type)
+        .map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
 #[wasm_bindgen]

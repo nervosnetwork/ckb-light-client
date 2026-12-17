@@ -61,6 +61,7 @@ pub enum DbCommandResponse {
     Iterator { kvs: Vec<KVPair> },
     IteratorKey { keys: Vec<Vec<u8>> },
     Batch,
+    GetRecordCount { count: usize },
 }
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -107,7 +108,26 @@ pub enum DbCommandRequest {
         direction: IteratorDirection,
         limit: usize,
     },
+    /// Count how many records satisfy the specified prefix.
+    /// Appended to preserve existing bincode command discriminants.
+    GetRecordCount { prefix: Vec<u8> },
 }
+
+#[derive(Deserialize, Serialize, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum GetRecordCountType {
+    All,
+    Transaction,
+    CellLockScript,
+    CellTypeScript,
+    TxLockScript,
+    TxTypeScript,
+    BlockByHash,
+    BlockByNumber,
+    CheckPointIndex,
+    Meta,
+}
+
 #[repr(i32)]
 #[derive(Debug)]
 /// Represent a 4-byte command which will be put in input buffer
