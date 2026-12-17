@@ -433,17 +433,7 @@ pub trait LightClientStorage: StorageBackend {
             block_hash.as_slice(),
         );
         let tx_hash = tx.calc_tx_hash();
-        // A proof can complete after body indexing. Preserve the known ordinal
-        // only when it belongs to this same block; input indexing uses it to
-        // delete the corresponding live-cell key.
-        let tx_index = self
-            .get_transaction(&tx_hash)
-            .filter(|(number, _, _)| {
-                *number == block_number
-                    && self.get_block_hash(*number).as_ref() == Some(&block_hash)
-            })
-            .map(|(_, index, _)| index)
-            .unwrap_or(u32::MAX);
+        let tx_index = u32::MAX;
         let key = Key::TxHash(&tx_hash).into_vec();
         let value: Vec<u8> = Value::Transaction(block_number, tx_index as TxIndex, tx).into();
         batch.put(&key, &value);
@@ -472,13 +462,12 @@ pub trait LightClientStorage: StorageBackend {
         let scripts: HashSet<(packed::Script, ScriptType)> = self
             .get_filter_scripts()
             .into_iter()
-            // A block replayed for a new subscription must not modify an index
-            // that has already processed this block, including spent outputs.
             .filter(|ss| {
                 ss.block_number < block_number || (block_number == 0 && ss.block_number == 0)
             })
             .map(|ss| (ss.script, ss.script_type))
             .collect();
+        let block_number: BlockNumber = block.header().raw().number().unpack();
         let mut filter_matched = false;
         let mut batch = self.batch();
         let block_header = block.header();
@@ -677,8 +666,7 @@ pub trait LightClientStorage: StorageBackend {
 
     /// Rollback to specified block number
     ///
-    /// N.B. The specified block will be removed. Affected script cursors are
-    /// rewound to the preceding block so the removed range can be re-indexed.
+    /// N.B. The specified block will be removed.
     fn rollback_to_block(&self, to_number: BlockNumber) {
         use super::extract_raw_data;
 
@@ -827,7 +815,6 @@ pub trait LightClientStorage: StorageBackend {
                         ScriptType::Lock => &[0],
                         ScriptType::Type => &[1],
                     });
-                    // The boundary block was removed, so it is not processed yet.
                     let value = to_number.saturating_sub(1).to_be_bytes().to_vec();
                     batch.put(&key, &value);
                 }

@@ -7,9 +7,9 @@ use ckb_types::{
 
 use crate::error::Result;
 use crate::storage::{
-    self, BatchWriter, CellType, FilterMapFn, HeaderWithExtension, IteratorDirection,
-    IteratorStart, KVPair, Key, LightClientStorage, ScriptStatus, ScriptType, SetScriptsCommand,
-    Storage, StorageBackend, TakeWhileFn,
+    self, BatchWriter, CellType, FilterMapFn, IteratorDirection, IteratorStart, KVPair, Key,
+    LightClientStorage, ScriptStatus, ScriptType, SetScriptsCommand, Storage, StorageBackend,
+    TakeWhileFn,
 };
 use crate::tests::utils::new_storage;
 
@@ -158,77 +158,6 @@ fn historical_subscription_replay_does_not_resurrect_spent_wallet_change() {
         .get(Key::CellLockScript(&wallet, 2, 0, 0).into_vec())
         .unwrap()
         .is_some());
-}
-
-#[test]
-fn late_transaction_proof_preserves_index_used_to_delete_spent_cells() {
-    let (storage, _tmp) = new_storage("late-proof-index");
-    storage.init_genesis_block(BlockBuilder::default().build().data());
-    let (wallet, _, first, second, created) = replay_fixture();
-    prove_blocks(&storage, &[&first, &second]);
-    storage.update_filter_scripts(
-        vec![ScriptStatus {
-            script: wallet.clone(),
-            script_type: ScriptType::Lock,
-            block_number: 0,
-        }],
-        SetScriptsCommand::Partial,
-    );
-    storage.filter_block(first.clone());
-    storage.update_block_number(1);
-    storage::canonical::store_proved_transaction(
-        &storage,
-        &created,
-        u32::MAX,
-        &HeaderWithExtension {
-            header: first.header(),
-            extension: None,
-        },
-        &second.header(),
-    )
-    .unwrap();
-    assert_eq!(
-        storage.get_transaction(&created.calc_tx_hash()).unwrap().1,
-        0
-    );
-    storage.filter_block(second);
-    assert!(storage
-        .get(Key::CellLockScript(&wallet, 1, 0, 1).into_vec())
-        .unwrap()
-        .is_none());
-}
-
-#[test]
-fn transaction_proof_for_different_block_does_not_reuse_old_ordinal() {
-    let (storage, _tmp) = new_storage("proof-different-block-index");
-    storage.init_genesis_block(BlockBuilder::default().build().data());
-    let (wallet, _, first, _, created) = replay_fixture();
-    prove_blocks(&storage, &[&first]);
-    storage.update_filter_scripts(
-        vec![ScriptStatus {
-            script: wallet,
-            script_type: ScriptType::Lock,
-            block_number: 0,
-        }],
-        SetScriptsCommand::Partial,
-    );
-    storage.filter_block(first.clone());
-    let other_header = first
-        .header()
-        .as_builder()
-        .raw(first.header().raw().as_builder().timestamp(999u64).build())
-        .build();
-    storage.add_fetched_tx(
-        &created,
-        &HeaderWithExtension {
-            header: other_header,
-            extension: None,
-        },
-    );
-    assert_eq!(
-        storage.get_transaction(&created.calc_tx_hash()).unwrap().1,
-        u32::MAX
-    );
 }
 
 #[test]

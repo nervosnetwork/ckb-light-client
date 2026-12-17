@@ -886,7 +886,7 @@ fn rpc() {
     assert_eq!(
         total_blocks - 3,
         scripts.into_iter().map(|s| s.block_number).max().unwrap(),
-        "rollback should leave the cursor before the first removed block"
+        "rollback should update script filter block number"
     );
 
     let rpc = create_block_filter_rpc(storage.clone(), create_peers());
