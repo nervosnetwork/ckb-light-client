@@ -271,6 +271,11 @@ To facilitate code migration, the rpc is similar as ckb-indexer, the only differ
 
 To facilitate code migration, the rpc is same as ckb-indexer, please refer to ckb-indexer rpc [doc](https://github.com/nervosnetwork/ckb-indexer#get_cells_capacity)
 
+For both `get_cells` and `get_cells_capacity`, `filter.script_len_range` is half-open: `[start, end)`.
+This changes the previous light-client behavior, which included the upper bound.
+To match cells without a type script in a lock-script search, use `[0, 1)` instead of `[0, 0]`;
+to include a script of length 37, use an upper bound of at least 38.
+
 ## License
 
 Licensed under [MIT License].

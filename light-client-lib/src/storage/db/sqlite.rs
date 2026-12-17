@@ -3,7 +3,6 @@
 
 use super::super::backend::{BatchWriter, FilterMapFn, StorageBackend, TakeWhileFn};
 use super::super::storage_trait::LightClientStorage;
-use super::super::{Byte32, Key};
 use super::iterator::{IteratorDirection, IteratorStart, KVPair};
 use crate::error::Result;
 use ckb_types::{
@@ -11,7 +10,7 @@ use ckb_types::{
         cell::{CellMeta, CellProvider, CellStatus},
         TransactionInfo,
     },
-    packed::{CellOutput, Header, OutPoint},
+    packed::{CellOutput, OutPoint},
     prelude::*,
 };
 use rusqlite::{Connection, OpenFlags};
@@ -23,6 +22,8 @@ use std::{
 #[derive(Clone)]
 pub struct Storage {
     pub(crate) conn: Arc<Mutex<Connection>>,
+    read_conn: Arc<Mutex<Connection>>,
+    db_path: Arc<PathBuf>,
 }
 
 impl Storage {
@@ -43,12 +44,72 @@ impl Storage {
         )
         .unwrap_or_else(|e| panic!("Failed to open sqlite database: {:?}", e));
 
-        // Initialize the schema
+        // Initialize the schema (enables WAL mode before opening the reader connection)
         Self::init_schema(&conn).expect("Failed to initialize sqlite schema");
+        let read_conn = Self::open_read_connection(&db_path)
+            .unwrap_or_else(|e| panic!("Failed to open sqlite read connection: {:?}", e));
 
         Self {
             conn: Arc::new(Mutex::new(conn)),
+            read_conn: Arc::new(Mutex::new(read_conn)),
+            db_path: Arc::new(db_path),
         }
+    }
+
+    fn open_read_connection(db_path: &Path) -> Result<Connection> {
+        let conn = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.execute_batch(
+            r#"
+            PRAGMA query_only = ON;
+            PRAGMA busy_timeout = 5000;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA mmap_size = 268435456;
+            PRAGMA cache_size = -65536;
+            "#,
+        )?;
+        Ok(conn)
+    }
+
+    fn run_iterator_query(
+        conn: &mut Connection,
+        start: &IteratorStart,
+        direction: IteratorDirection,
+        take_while_fn: TakeWhileFn,
+        filter_map_fn: FilterMapFn,
+        limit: usize,
+    ) -> Result<Vec<KVPair>> {
+        let transaction = conn.transaction()?;
+        let (order, comparison) = match (direction, start.should_skip_first()) {
+            (IteratorDirection::Forward, false) => ("ASC", ">="),
+            (IteratorDirection::Forward, true) => ("ASC", ">"),
+            (IteratorDirection::Reverse, false) => ("DESC", "<="),
+            (IteratorDirection::Reverse, true) => ("DESC", "<"),
+        };
+        let mut statement = transaction.prepare(&format!(
+            "SELECT key, value FROM kv_store WHERE key {comparison} ? ORDER BY key {order}"
+        ))?;
+        let mut query = statement.query(rusqlite::params![start.key()])?;
+        let mut result = Vec::new();
+        while let Some(row) = query.next()? {
+            let key: Vec<u8> = row.get(0)?;
+            if !take_while_fn(&key) {
+                break;
+            }
+            let value: Vec<u8> = row.get(1)?;
+            if let Some(mapped) = filter_map_fn(&key, &value) {
+                result.push(KVPair { key, value: mapped });
+                if result.len() == limit {
+                    break;
+                }
+            }
+        }
+        drop(query);
+        drop(statement);
+        transaction.commit()?;
+        Ok(result)
     }
 
     fn init_schema(conn: &Connection) -> Result<()> {
@@ -161,6 +222,42 @@ impl BatchWriter for Batch {
 impl StorageBackend for Storage {
     type Batch = Batch;
 
+    fn try_collect_prefix_page(&self, prefix: Vec<u8>, limit: usize) -> Result<Vec<KVPair>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| crate::error::Error::runtime("poisoned database lock"))?;
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        if let Some(upper) = super::super::backend::prefix_upper_bound(&prefix) {
+            let mut statement = conn.prepare(
+                "SELECT key, value FROM kv_store WHERE key >= ? AND key < ? ORDER BY key ASC LIMIT ?",
+            )?;
+            let rows = statement.query_map(rusqlite::params![prefix, upper, limit_i64], |row| {
+                Ok(KVPair {
+                    key: row.get(0)?,
+                    value: row.get(1)?,
+                })
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(Into::into)
+        } else {
+            let mut statement = conn.prepare(
+                "SELECT key, value FROM kv_store WHERE key >= ? ORDER BY key ASC LIMIT ?",
+            )?;
+            let rows = statement.query_map(rusqlite::params![prefix, limit_i64], |row| {
+                Ok(KVPair {
+                    key: row.get(0)?,
+                    value: row.get(1)?,
+                })
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(Into::into)
+        }
+    }
+
     fn get_many(&self, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
         use rusqlite::OptionalExtension;
         let conn = self
@@ -196,40 +293,36 @@ impl StorageBackend for Storage {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        // Materialize the selected prefix from one SELECT before invoking a
-        // filter callback: the callback may read this non-reentrant connection.
-        let rows = {
-            let conn = self
-                .conn
-                .lock()
-                .map_err(|_| crate::error::Error::runtime("poisoned database lock"))?;
-            let (order, comparison) = match (direction, start.should_skip_first()) {
-                (IteratorDirection::Forward, false) => ("ASC", ">="),
-                (IteratorDirection::Forward, true) => ("ASC", ">"),
-                (IteratorDirection::Reverse, false) => ("DESC", "<="),
-                (IteratorDirection::Reverse, true) => ("DESC", "<"),
-            };
-            let mut statement = conn.prepare(&format!(
-                "SELECT key, value FROM kv_store WHERE key {comparison} ? ORDER BY key {order}"
-            ))?;
-            let mut query = statement.query(rusqlite::params![start.key()])?;
-            let mut rows = Vec::new();
-            while let Some(row) = query.next()? {
-                let key: Vec<u8> = row.get(0)?;
-                if !take_while_fn(&key) {
-                    break;
-                }
-                rows.push((key, row.get::<_, Vec<u8>>(1)?));
+        if self.conn.is_poisoned() {
+            return Err(crate::error::Error::runtime("poisoned database lock"));
+        }
+        // Stream from a dedicated WAL read-only connection so one scan holds a
+        // single consistent SQLite snapshot without locking `self.conn` (allowing
+        // `filter_map_fn` to call `self.get`/`self.put` without deadlocking).
+        match self.read_conn.try_lock() {
+            Ok(mut read_conn) => Self::run_iterator_query(
+                &mut read_conn,
+                &start,
+                direction,
+                take_while_fn,
+                filter_map_fn,
+                limit,
+            ),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let mut fallback = Self::open_read_connection(&self.db_path)?;
+                Self::run_iterator_query(
+                    &mut fallback,
+                    &start,
+                    direction,
+                    take_while_fn,
+                    filter_map_fn,
+                    limit,
+                )
             }
-            rows
-        };
-        Ok(rows
-            .into_iter()
-            .filter_map(|(key, value)| {
-                filter_map_fn(&key, &value).map(|value| KVPair { key, value })
-            })
-            .take(limit)
-            .collect())
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                Err(crate::error::Error::runtime("poisoned database lock"))
+            }
+        }
     }
 
     fn get(&self, key: Vec<u8>) -> Result<Option<Vec<u8>>> {
@@ -250,6 +343,25 @@ impl StorageBackend for Storage {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM kv_store WHERE key = ?", rusqlite::params![key])
             .map_err(|e| crate::error::Error::runtime(format!("Failed to delete: {}", e)))?;
+        Ok(())
+    }
+
+    fn delete_prefix(&self, prefix: &[u8]) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| crate::error::Error::runtime("poisoned database lock"))?;
+        if let Some(upper) = super::super::backend::prefix_upper_bound(prefix) {
+            conn.execute(
+                "DELETE FROM kv_store WHERE key >= ? AND key < ?",
+                rusqlite::params![prefix, upper],
+            )?;
+        } else {
+            conn.execute(
+                "DELETE FROM kv_store WHERE key >= ?",
+                rusqlite::params![prefix],
+            )?;
+        }
         Ok(())
     }
 
@@ -321,23 +433,15 @@ impl LightClientStorage for Storage {}
 impl CellProvider for Storage {
     // assume all cells are live and load data eagerly
     fn cell(&self, out_point: &OutPoint, _eager_load: bool) -> CellStatus {
-        if let Some((block_number, tx_index, tx)) = self.get_transaction(&out_point.tx_hash()) {
-            let block_hash = Byte32::from_slice(
-                &StorageBackend::get(self, Key::BlockNumber(block_number).into_vec())
-                    .expect("db get should be ok")
-                    .expect("stored block number / hash mapping"),
-            )
-            .expect("stored block hash should be OK");
-
-            let header = Header::from_slice(
-                &StorageBackend::get(self, Key::BlockHash(&block_hash).into_vec())
-                    .expect("db get should be ok")
-                    .expect("stored block hash / header mapping")[..Header::TOTAL_SIZE],
-            )
-            .expect("stored header should be OK")
-            .into_view();
-
+        if let Ok(Some(stored)) = crate::storage::canonical::transaction(self, &out_point.tx_hash())
+        {
+            let block_number = stored.number;
+            let tx_index = stored.index;
+            let tx = stored.transaction;
+            let header = stored.header.into_view();
+            let block_hash = header.hash();
             let output_index = out_point.index().unpack();
+            let tx_index = crate::storage::canonical::resolver_index(&tx, tx_index);
             let tx = tx.into_view();
             if let Some(cell_output) = tx.outputs().get(output_index) {
                 let output_data = tx
@@ -365,7 +469,6 @@ impl CellProvider for Storage {
         CellStatus::Unknown
     }
 }
-
 #[cfg(test)]
 mod checked_read_tests {
     use super::*;
@@ -391,5 +494,39 @@ mod checked_read_tests {
                 1
             )
             .is_err());
+    }
+
+    #[test]
+    fn prefix_page_is_ordered_bounded_and_excludes_neighboring_prefixes() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::new(directory.path());
+        for key in [
+            b"p/1".to_vec(),
+            b"p/2".to_vec(),
+            b"p/3".to_vec(),
+            b"q/1".to_vec(),
+        ] {
+            storage.put(key.clone(), key).unwrap();
+        }
+        let page = storage.try_collect_prefix_page(b"p/".to_vec(), 2).unwrap();
+        assert_eq!(
+            page.iter()
+                .map(|row| row.key.as_slice())
+                .collect::<Vec<_>>(),
+            vec![b"p/1".as_slice(), b"p/2".as_slice()]
+        );
+        let mut batch = storage.batch();
+        for row in page {
+            batch.delete(&row.key);
+        }
+        batch.commit().unwrap();
+        let remaining = storage.try_collect_prefix_page(b"p/".to_vec(), 2).unwrap();
+        assert_eq!(
+            remaining
+                .iter()
+                .map(|row| row.key.as_slice())
+                .collect::<Vec<_>>(),
+            vec![b"p/3".as_slice()]
+        );
     }
 }
