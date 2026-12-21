@@ -3,6 +3,8 @@
 // This trait abstracts the basic storage operations, allowing business logic to be
 // shared across RocksDB, SQLite, and IndexedDB backends.
 
+use std::sync::Mutex;
+
 use crate::error::Result;
 
 use super::{IteratorDirection, IteratorStart, KVPair};
@@ -175,6 +177,12 @@ pub trait StorageBackend: Send + Sync {
         ))
     }
 
+    /// Optional shared write mutex used by [`super::engine::StorageEngine`] to
+    /// serialize mutating transitions across clones of the same backend handle.
+    fn engine_write_lock(&self) -> Option<&Mutex<()>> {
+        None
+    }
+
     /// Put key-value pair
     fn put(&self, key: Vec<u8>, value: Vec<u8>) -> Result<()>;
 
@@ -258,4 +266,66 @@ pub trait StorageBackend: Send + Sync {
         filter_map_fn: FilterMapFn,
         limit: usize,
     ) -> Vec<KVPair>;
+}
+
+impl<S: StorageBackend + ?Sized> StorageBackend for &S {
+    type Batch = S::Batch;
+
+    fn get(&self, key: Vec<u8>) -> Result<Option<Vec<u8>>> {
+        (**self).get(key)
+    }
+
+    fn get_many(&self, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
+        (**self).get_many(keys)
+    }
+
+    fn open_read_snapshot(&self) -> Result<Box<dyn ReadSnapshot + '_>> {
+        (**self).open_read_snapshot()
+    }
+
+    fn engine_write_lock(&self) -> Option<&Mutex<()>> {
+        (**self).engine_write_lock()
+    }
+
+    fn put(&self, key: Vec<u8>, value: Vec<u8>) -> Result<()> {
+        (**self).put(key, value)
+    }
+
+    fn delete(&self, key: &[u8]) -> Result<()> {
+        (**self).delete(key)
+    }
+
+    fn batch(&self) -> Self::Batch {
+        (**self).batch()
+    }
+
+    fn try_collect_prefix_page(&self, prefix: Vec<u8>, limit: usize) -> Result<Vec<KVPair>> {
+        (**self).try_collect_prefix_page(prefix, limit)
+    }
+
+    fn delete_prefix(&self, prefix: &[u8]) -> Result<()> {
+        (**self).delete_prefix(prefix)
+    }
+
+    fn try_collect_iterator(
+        &self,
+        start: IteratorStart,
+        direction: IteratorDirection,
+        take_while_fn: TakeWhileFn,
+        filter_map_fn: FilterMapFn,
+        limit: usize,
+    ) -> Result<Vec<KVPair>> {
+        (**self).try_collect_iterator(start, direction, take_while_fn, filter_map_fn, limit)
+    }
+
+    fn collect_iterator(
+        &self,
+        start: IteratorStart,
+        direction: IteratorDirection,
+        take_while_fn: TakeWhileFn,
+        filter_map_fn: FilterMapFn,
+        limit: usize,
+    ) -> Vec<KVPair> {
+        (**self).collect_iterator(start, direction, take_while_fn, filter_map_fn, limit)
+    }
 }

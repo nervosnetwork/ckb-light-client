@@ -18,6 +18,7 @@ use ckb_types::{
 mod backend;
 pub(crate) mod canonical;
 mod db;
+pub mod engine;
 mod storage_trait;
 
 // Re-export storage backend trait (low-level KV operations)
