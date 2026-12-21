@@ -586,7 +586,10 @@ fn ranges_affect_global_index(
         .max()
         .unwrap_or(0);
     for range in ranges {
-        if range.start_number <= max_cursor || !pending_range_is_current(snap, meta, range)? {
+        if range.start_number <= max_cursor
+            || range.matches.iter().any(|m| m.indexed)
+            || !pending_range_is_current(snap, meta, range)?
+        {
             return Ok(true);
         }
     }
@@ -655,7 +658,10 @@ fn script_prefix_available(
         return Ok(false);
     }
     for range in ranges {
-        if range.start_number <= cursor || !pending_range_is_current(snap, meta, range)? {
+        if range.start_number <= cursor
+            || range.matches.iter().any(|m| m.indexed)
+            || !pending_range_is_current(snap, meta, range)?
+        {
             return Ok(false);
         }
     }
