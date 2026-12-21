@@ -17,11 +17,10 @@ use ckb_types::{
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use super::super::backend::{
-    prefix_upper_bound, BatchWriter, FilterMapFn, ReadSnapshot, ScanControl, ScanVisitor,
-    StorageBackend, TakeWhileFn,
+    prefix_upper_bound, BatchWriter, ReadSnapshot, ScanControl, ScanVisitor, StorageBackend,
 };
 use super::super::storage_trait::LightClientStorage;
-use super::iterator::{IteratorDirection, IteratorStart, KVPair};
+use super::iterator::{IteratorDirection, IteratorStart};
 use crate::error::Result;
 
 const MAX_IDLE_READ_CONNS: usize = 4;
@@ -317,46 +316,6 @@ impl ReadSnapshot for SqliteReadSnapshot<'_> {
 impl StorageBackend for Storage {
     type Batch = Batch;
 
-    fn try_collect_prefix_page(&self, prefix: Vec<u8>, limit: usize) -> Result<Vec<KVPair>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| crate::error::Error::runtime("poisoned database lock"))?;
-        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-        if let Some(upper) = prefix_upper_bound(&prefix) {
-            let mut statement = conn.prepare(
-                "SELECT key, value FROM kv_store WHERE key >= ? AND key < ? ORDER BY key ASC LIMIT ?",
-            )?;
-            let rows = statement.query_map(rusqlite::params![prefix, upper, limit_i64], |row| {
-                Ok(KVPair {
-                    key: row.get(0)?,
-                    value: row.get(1)?,
-                })
-            })?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(Into::into)
-        } else {
-            let mut statement = conn.prepare(
-                "SELECT key, value FROM kv_store WHERE key >= ? ORDER BY key ASC LIMIT ?",
-            )?;
-            let rows = statement.query_map(rusqlite::params![prefix, limit_i64], |row| {
-                Ok(KVPair {
-                    key: row.get(0)?,
-                    value: row.get(1)?,
-                })
-            })?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(Into::into)
-        }
-    }
-
-    fn get_many(&self, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
-        self.open_read_snapshot()?.get_many(keys)
-    }
-
     fn open_read_snapshot(&self) -> Result<Box<dyn ReadSnapshot + '_>> {
         let conn = self.checkout_read_connection()?;
         // Begin a deferred read transaction and issue a minimal B-tree read so
@@ -379,37 +338,6 @@ impl StorageBackend for Storage {
 
     fn engine_write_lock(&self) -> Option<&Mutex<()>> {
         Some(&self.write_lock)
-    }
-
-    fn try_collect_iterator(
-        &self,
-        start: IteratorStart,
-        direction: IteratorDirection,
-        take_while_fn: TakeWhileFn,
-        filter_map_fn: FilterMapFn,
-        limit: usize,
-    ) -> Result<Vec<KVPair>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let snapshot = self.open_read_snapshot()?;
-        let mut result = Vec::new();
-        snapshot.scan(&start, direction, None, &mut |key, value| {
-            if !take_while_fn(key) {
-                return Ok(ScanControl::Break);
-            }
-            if let Some(mapped) = filter_map_fn(key, value) {
-                result.push(KVPair {
-                    key: key.to_vec(),
-                    value: mapped,
-                });
-                if result.len() == limit {
-                    return Ok(ScanControl::Break);
-                }
-            }
-            Ok(ScanControl::Continue)
-        })?;
-        Ok(result)
     }
 
     fn get(&self, key: Vec<u8>) -> Result<Option<Vec<u8>>> {
@@ -438,7 +366,7 @@ impl StorageBackend for Storage {
             .conn
             .lock()
             .map_err(|_| crate::error::Error::runtime("poisoned database lock"))?;
-        if let Some(upper) = super::super::backend::prefix_upper_bound(prefix) {
+        if let Some(upper) = prefix_upper_bound(prefix) {
             conn.execute(
                 "DELETE FROM kv_store WHERE key >= ? AND key < ?",
                 rusqlite::params![prefix, upper],
@@ -454,62 +382,6 @@ impl StorageBackend for Storage {
 
     fn batch(&self) -> Self::Batch {
         Storage::batch(self)
-    }
-
-    fn collect_iterator(
-        &self,
-        start: IteratorStart,
-        direction: IteratorDirection,
-        take_while_fn: TakeWhileFn,
-        filter_map_fn: FilterMapFn,
-        limit: usize,
-    ) -> Vec<KVPair> {
-        // First, collect all matching rows while holding the lock.
-        // This is necessary because filter_map_fn may call storage.get() which needs the lock,
-        // and std::sync::Mutex is not reentrant. By collecting rows first and releasing the lock,
-        // we avoid deadlock when filter_map_fn tries to acquire the lock again.
-        let rows: Vec<(Vec<u8>, Vec<u8>)> = {
-            let conn = self.conn.lock().unwrap();
-
-            let (order_clause, comparison) = match direction {
-                IteratorDirection::Forward => ("ASC", ">="),
-                IteratorDirection::Reverse => ("DESC", "<="),
-            };
-
-            let query = format!(
-                "SELECT key, value FROM kv_store WHERE key {} ? ORDER BY key {}",
-                comparison, order_clause
-            );
-
-            let mut stmt = conn.prepare(&query).expect("prepare query");
-
-            let from_key = start.key();
-            let query_rows = stmt
-                .query_map(rusqlite::params![from_key], |row| {
-                    Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
-                })
-                .expect("query rows");
-
-            // Collect rows that pass the take_while condition.
-            // We need to eagerly collect because the lock must be released before filter_map_fn runs.
-            query_rows
-                .filter_map(|r| r.ok())
-                .filter(|(key, _)| !(start.should_skip_first() && key == start.key()))
-                .take_while(|(key, _)| take_while_fn(key))
-                .collect()
-        };
-        // Lock is released here
-
-        // Now process rows with filter_map_fn (which may call storage.get())
-        rows.into_iter()
-            .filter_map(|(key, value)| {
-                filter_map_fn(&key, &value).map(|transformed_value| KVPair {
-                    key,
-                    value: transformed_value,
-                })
-            })
-            .take(limit)
-            .collect()
     }
 }
 
@@ -562,7 +434,7 @@ mod checked_read_tests {
     use super::*;
 
     #[test]
-    fn poisoned_connection_returns_read_and_scan_errors() {
+    fn poisoned_connection_returns_snapshot_error() {
         let directory = tempfile::tempdir().unwrap();
         let storage = Storage::new(directory.path());
         let connection = storage.conn.clone();
@@ -572,21 +444,11 @@ mod checked_read_tests {
         })
         .join()
         .is_err());
-        assert!(storage.get_many(&[vec![1]]).is_err());
         assert!(storage.open_read_snapshot().is_err());
-        assert!(storage
-            .try_collect_iterator(
-                IteratorStart::From(vec![]),
-                IteratorDirection::Forward,
-                Box::new(|_| true),
-                Box::new(|_, value| Some(value.to_vec())),
-                1
-            )
-            .is_err());
     }
 
     #[test]
-    fn prefix_page_is_ordered_bounded_and_excludes_neighboring_prefixes() {
+    fn prefix_scan_is_ordered_bounded_and_excludes_neighboring_prefixes() {
         let directory = tempfile::tempdir().unwrap();
         let storage = Storage::new(directory.path());
         for key in [
@@ -597,25 +459,38 @@ mod checked_read_tests {
         ] {
             storage.put(key.clone(), key).unwrap();
         }
-        let page = storage.try_collect_prefix_page(b"p/".to_vec(), 2).unwrap();
-        assert_eq!(
-            page.iter()
-                .map(|row| row.key.as_slice())
-                .collect::<Vec<_>>(),
-            vec![b"p/1".as_slice(), b"p/2".as_slice()]
-        );
-        let mut batch = storage.batch();
-        for row in page {
-            batch.delete(&row.key);
-        }
-        batch.commit().unwrap();
-        let remaining = storage.try_collect_prefix_page(b"p/".to_vec(), 2).unwrap();
-        assert_eq!(
-            remaining
-                .iter()
-                .map(|row| row.key.as_slice())
-                .collect::<Vec<_>>(),
-            vec![b"p/3".as_slice()]
-        );
+        let snap = storage.open_read_snapshot().unwrap();
+        let mut keys = Vec::new();
+        snap.scan(
+            &IteratorStart::From(b"p/".to_vec()),
+            IteratorDirection::Forward,
+            Some(b"p/"),
+            &mut |key, _value| {
+                keys.push(key.to_vec());
+                if keys.len() >= 2 {
+                    Ok(ScanControl::Break)
+                } else {
+                    Ok(ScanControl::Continue)
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(keys, vec![b"p/1".to_vec(), b"p/2".to_vec()]);
+        drop(snap);
+
+        storage.delete_prefix(b"p/").unwrap();
+        let snap = storage.open_read_snapshot().unwrap();
+        let mut remaining = Vec::new();
+        snap.scan(
+            &IteratorStart::From(vec![]),
+            IteratorDirection::Forward,
+            None,
+            &mut |key, _| {
+                remaining.push(key.to_vec());
+                Ok(ScanControl::Continue)
+            },
+        )
+        .unwrap();
+        assert_eq!(remaining, vec![b"q/1".to_vec()]);
     }
 }

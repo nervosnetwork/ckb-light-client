@@ -42,15 +42,7 @@ fn delete(key: &[u8]) -> BatchOperation {
 }
 
 async fn command(db: &Database, cmd: DbCommandRequest) -> anyhow::Result<DbCommandResponse> {
-    handle_db_command(
-        db,
-        STORE_NAME,
-        cmd,
-        |_| true,
-        |_, _, _| async { None },
-        None,
-    )
-    .await
+    handle_db_command(db, STORE_NAME, cmd, None).await
 }
 
 async fn batch(
@@ -216,109 +208,67 @@ async fn maintainer_browser_matches_native_boundary_contract() {
     batch(&db, keys.iter().map(|key| put(key, key)).collect())
         .await
         .unwrap();
-    for mode in 0..4 {
-        let mut cases = 0;
-        for boundary in [
-            vec![],
-            vec![0],
-            vec![10],
-            vec![15],
-            vec![20],
-            vec![20, 0],
-            vec![20, 0, 1],
-            vec![20, 254],
-            vec![25],
-            vec![30],
-            vec![255],
-            vec![255, 0],
-        ] {
-            for direction in [IteratorDirection::Forward, IteratorDirection::Reverse] {
-                for exclusive in [false, true] {
-                    for limit in [0, 1, 2, 100] {
-                        let start = if exclusive {
-                            IteratorStart::After(boundary.clone())
-                        } else {
-                            IteratorStart::From(boundary.clone())
-                        };
-                        let mut expected = keys
-                            .iter()
-                            .filter(|key| match (direction, exclusive) {
-                                (IteratorDirection::Forward, false) => *key >= &boundary,
-                                (IteratorDirection::Forward, true) => *key > &boundary,
-                                (IteratorDirection::Reverse, false) => *key <= &boundary,
-                                (IteratorDirection::Reverse, true) => *key < &boundary,
-                            })
-                            .cloned()
-                            .collect::<Vec<_>>();
-                        if direction == IteratorDirection::Reverse {
-                            expected.reverse();
-                        }
-                        expected.truncate(limit);
-                        let command = match mode {
-                            0 => DbCommandRequest::LegacyIterator {
-                                start,
-                                direction,
-                                limit,
-                            },
-                            1 => DbCommandRequest::CheckedIterator {
-                                start,
-                                direction,
-                                limit,
-                            },
-                            2 => DbCommandRequest::IteratorKey {
-                                start,
-                                direction,
-                                limit,
-                            },
-                            _ => DbCommandRequest::Iterator {
-                                start,
-                                direction,
-                                limit,
-                            },
-                        };
-                        let response = handle_db_command(
-                            &db,
-                            STORE_NAME,
-                            command,
-                            |_| true,
-                            |key, value, _| {
-                                let output = if mode == 2 {
-                                    key.to_vec()
-                                } else {
-                                    value.to_vec()
-                                };
-                                async move { Some(output) }
-                            },
-                            None,
-                        )
-                        .await
-                        .unwrap();
-                        let actual = match response {
-                            DbCommandResponse::Iterator { kvs } => kvs
-                                .into_iter()
-                                .map(|row| {
-                                    assert_eq!(row.key, row.value);
-                                    row.key
-                                })
-                                .collect::<Vec<_>>(),
-                            DbCommandResponse::IteratorKey { keys } => keys,
-                            other => panic!("unexpected response {other:?}"),
-                        };
-                        assert_eq!(actual,expected,"mode={mode} boundary={boundary:?} direction={direction:?} exclusive={exclusive} limit={limit}");
-                        cases += 1;
+    let mut cases = 0;
+    for boundary in [
+        vec![],
+        vec![0],
+        vec![10],
+        vec![15],
+        vec![20],
+        vec![20, 0],
+        vec![20, 0, 1],
+        vec![20, 254],
+        vec![25],
+        vec![30],
+        vec![255],
+        vec![255, 0],
+    ] {
+        for direction in [IteratorDirection::Forward, IteratorDirection::Reverse] {
+            for exclusive in [false, true] {
+                for limit in [0, 1, 2, 100] {
+                    let start = if exclusive {
+                        IteratorStart::After(boundary.clone())
+                    } else {
+                        IteratorStart::From(boundary.clone())
+                    };
+                    let mut expected = keys
+                        .iter()
+                        .filter(|key| match (direction, exclusive) {
+                            (IteratorDirection::Forward, false) => *key >= &boundary,
+                            (IteratorDirection::Forward, true) => *key > &boundary,
+                            (IteratorDirection::Reverse, false) => *key <= &boundary,
+                            (IteratorDirection::Reverse, true) => *key < &boundary,
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    if direction == IteratorDirection::Reverse {
+                        expected.reverse();
                     }
+                    expected.truncate(limit);
+                    let actual = scan(&db, start, direction, limit)
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .map(|row| {
+                            assert_eq!(row.key, row.value);
+                            row.key
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        actual, expected,
+                        "boundary={boundary:?} direction={direction:?} exclusive={exclusive} limit={limit}"
+                    );
+                    cases += 1;
                 }
             }
         }
-        wasm_bindgen_test::console_log!(
-            "cross-backend boundary contract mode={mode}: {cases} cases"
-        );
     }
+    wasm_bindgen_test::console_log!("cross-backend boundary contract: {cases} cases");
     remove(db, &name).await;
 }
 
 #[wasm_bindgen_test]
-async fn binary_prefix_pages_continue_at_exact_boundaries_in_all_modes() {
+async fn binary_prefix_pages_continue_at_exact_boundaries() {
     let name = database_name();
     let db = open_database(&name).await.unwrap();
     let keys = vec![
@@ -337,143 +287,40 @@ async fn binary_prefix_pages_continue_at_exact_boundaries_in_all_modes() {
                 .await
                 .unwrap();
         }
-        for mode in 0..4 {
-            for direction in [IteratorDirection::Forward, IteratorDirection::Reverse] {
-                let mut start = if populated {
-                    IteratorStart::From(match direction {
-                        IteratorDirection::Forward => vec![],
-                        IteratorDirection::Reverse => vec![255, 255],
-                    })
-                } else {
-                    IteratorStart::After(vec![0, 0])
-                };
-                let mut actual = Vec::new();
-                for page in 0..5 {
-                    let request = match mode {
-                        0 => DbCommandRequest::LegacyIterator {
-                            start,
-                            direction,
-                            limit: 2,
-                        },
-                        1 => DbCommandRequest::CheckedIterator {
-                            start,
-                            direction,
-                            limit: 2,
-                        },
-                        2 => DbCommandRequest::IteratorKey {
-                            start,
-                            direction,
-                            limit: 2,
-                        },
-                        _ => DbCommandRequest::Iterator {
-                            start,
-                            direction,
-                            limit: 2,
-                        },
-                    };
-                    let response = handle_db_command(
-                        &db,
-                        STORE_NAME,
-                        request,
-                        |_| true,
-                        |key, _, _| {
-                            let key = key.to_vec();
-                            async move { Some(key) }
-                        },
-                        None,
-                    )
+        for direction in [IteratorDirection::Forward, IteratorDirection::Reverse] {
+            let mut start = if populated {
+                IteratorStart::From(match direction {
+                    IteratorDirection::Forward => vec![],
+                    IteratorDirection::Reverse => vec![255, 255],
+                })
+            } else {
+                IteratorStart::After(vec![0, 0])
+            };
+            let mut actual = Vec::new();
+            for page in 0..5 {
+                let rows = scan(&db, start, direction, 2)
                     .await
-                    .unwrap();
-                    let rows = match response {
-                        DbCommandResponse::Iterator { kvs } => kvs
-                            .into_iter()
-                            .map(|row| {
-                                assert_eq!(row.key, row.value);
-                                row.key
-                            })
-                            .collect::<Vec<_>>(),
-                        DbCommandResponse::IteratorKey { keys } => keys,
-                        other => panic!("unexpected response {other:?}"),
-                    };
-                    assert_eq!(rows.len(), if !populated || page == 4 { 0 } else { 2 });
-                    if rows.is_empty() {
-                        break;
-                    }
-                    start = IteratorStart::After(rows.last().unwrap().clone());
-                    actual.extend(rows);
+                    .unwrap()
+                    .into_iter()
+                    .map(|row| {
+                        assert_eq!(row.key, row.value);
+                        row.key
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(rows.len(), if !populated || page == 4 { 0 } else { 2 });
+                if rows.is_empty() {
+                    break;
                 }
-                let mut expected = if populated { keys.clone() } else { vec![] };
-                if direction == IteratorDirection::Reverse {
-                    expected.reverse();
-                }
-                assert_eq!(actual, expected);
+                start = IteratorStart::After(rows.last().unwrap().clone());
+                actual.extend(rows);
             }
+            let mut expected = if populated { keys.clone() } else { vec![] };
+            if direction == IteratorDirection::Reverse {
+                expected.reverse();
+            }
+            assert_eq!(actual, expected);
         }
     }
-    remove(db, &name).await;
-}
-
-#[wasm_bindgen_test]
-async fn maintainer_legacy_cursor_failure_preserves_partial_rows_and_keys() {
-    let name = database_name();
-    let db = open_database(&name).await.unwrap();
-    batch(&db, vec![put(&[1], &[11]), put(&[2], &[22])])
-        .await
-        .unwrap();
-    for keys_only in [false, true] {
-        fail_advance();
-        let cmd = if keys_only {
-            DbCommandRequest::IteratorKey {
-                start: IteratorStart::From(vec![1]),
-                direction: IteratorDirection::Forward,
-                limit: 10,
-            }
-        } else {
-            DbCommandRequest::LegacyIterator {
-                start: IteratorStart::From(vec![1]),
-                direction: IteratorDirection::Forward,
-                limit: 10,
-            }
-        };
-        let result = handle_db_command(
-            &db,
-            STORE_NAME,
-            cmd,
-            |_| true,
-            |key, value, _| {
-                let output = if keys_only {
-                    key.to_vec()
-                } else {
-                    value.to_vec()
-                };
-                async move { Some(output) }
-            },
-            None,
-        )
-        .await;
-        restore_advance();
-        match result.expect("legacy advance failure must preserve its retrieved prefix") {
-            DbCommandResponse::Iterator { kvs } => {
-                assert_eq!(kvs.len(), 1);
-                assert_eq!(kvs[0].key, vec![1]);
-                assert_eq!(kvs[0].value, vec![11]);
-            }
-            DbCommandResponse::IteratorKey { keys } => assert_eq!(keys, vec![vec![1]]),
-            other => panic!("unexpected legacy response: {other:?}"),
-        }
-    }
-    assert_eq!(
-        scan(
-            &db,
-            IteratorStart::From(vec![1]),
-            IteratorDirection::Forward,
-            10
-        )
-        .await
-        .unwrap()
-        .len(),
-        2
-    );
     remove(db, &name).await;
 }
 
@@ -525,52 +372,31 @@ async fn maintainer_aborted_cursor_transactions_never_return_partial_success() {
     batch(&db, vec![put(&[1], &[11]), put(&[2], &[22])])
         .await
         .unwrap();
-    for mode in 0..3 {
-        abort_advance();
-        let start = IteratorStart::From(vec![1]);
-        let direction = IteratorDirection::Forward;
-        let command = match mode {
-            0 => DbCommandRequest::LegacyIterator {
-                start,
-                direction,
-                limit: 10,
-            },
-            1 => DbCommandRequest::CheckedIterator {
-                start,
-                direction,
-                limit: 10,
-            },
-            _ => DbCommandRequest::IteratorKey {
-                start,
-                direction,
-                limit: 10,
-            },
-        };
-        let result = handle_db_command(
+    abort_advance();
+    let result = scan(
+        &db,
+        IteratorStart::From(vec![1]),
+        IteratorDirection::Forward,
+        10,
+    )
+    .await;
+    restore_advance();
+    assert!(
+        result.is_err(),
+        "ScanPage certified an aborted scan: {result:?}"
+    );
+    assert_eq!(
+        scan(
             &db,
-            STORE_NAME,
-            command,
-            |_| true,
-            |_, value, _| {
-                let value = value.to_vec();
-                async move { Some(value) }
-            },
-            None,
+            IteratorStart::From(vec![1]),
+            IteratorDirection::Forward,
+            10
         )
-        .await;
-        restore_advance();
-        assert!(
-            result.is_err(),
-            "mode={mode} certified an aborted scan: {result:?}"
-        );
-        assert_eq!(
-            scan(&db, IteratorStart::From(vec![1]), direction, 10)
-                .await
-                .unwrap()
-                .len(),
-            2
-        );
-    }
+        .await
+        .unwrap()
+        .len(),
+        2
+    );
     fail_advance();
     let page = scan(
         &db,
@@ -600,24 +426,19 @@ async fn scan(
     direction: IteratorDirection,
     limit: usize,
 ) -> anyhow::Result<Vec<KVPair>> {
-    match handle_db_command(
+    match command(
         db,
-        STORE_NAME,
-        DbCommandRequest::CheckedIterator {
+        DbCommandRequest::ScanPage {
             start,
             direction,
+            prefix: None,
             limit,
+            max_bytes: usize::MAX,
         },
-        |_| true,
-        |_, value, _| {
-            let value = value.to_vec();
-            async move { Some(value) }
-        },
-        None,
     )
     .await?
     {
-        DbCommandResponse::Iterator { kvs } => Ok(kvs),
+        DbCommandResponse::ScanPage { kvs, .. } => Ok(kvs),
         other => panic!("Unexpected scan response: {other:?}"),
     }
 }
@@ -739,29 +560,6 @@ async fn scans_handle_empty_ranges_limits_and_exclusive_missing_boundaries() {
             expected
         );
     }
-    let result = handle_db_command(
-        &db,
-        STORE_NAME,
-        DbCommandRequest::Iterator {
-            start: IteratorStart::From(vec![10]),
-            direction: IteratorDirection::Forward,
-            limit: 1,
-        },
-        |key| key[0] < 30,
-        |key, value, _| {
-            let result = (key[0] != 10).then(|| vec![value[0] + 1]);
-            async move { result }
-        },
-        None,
-    )
-    .await
-    .unwrap();
-    if let DbCommandResponse::Iterator { kvs } = result {
-        assert_eq!(kvs.len(), 1);
-        assert_eq!(kvs[0].value, vec![21]);
-    } else {
-        panic!("wrong scan response");
-    }
     batch(&db, vec![put(&[], &[])]).await.unwrap();
     let empty = scan(
         &db,
@@ -796,50 +594,6 @@ async fn cursor_advance_failure_discards_the_partial_page() {
     assert!(
         result.is_err(),
         "cursor failure returned partial success: {result:?}"
-    );
-    assert_eq!(
-        scan(
-            &db,
-            IteratorStart::From(vec![1]),
-            IteratorDirection::Forward,
-            10
-        )
-        .await
-        .unwrap()
-        .len(),
-        2
-    );
-    remove(db, &name).await;
-}
-
-#[wasm_bindgen_test]
-async fn maintainer_old_checked_client_iterator_tag_remains_strict() {
-    let name = database_name();
-    let db = open_database(&name).await.unwrap();
-    batch(&db, vec![put(&[1], &[11]), put(&[2], &[22])])
-        .await
-        .unwrap();
-    fail_advance();
-    let result = handle_db_command(
-        &db,
-        STORE_NAME,
-        DbCommandRequest::Iterator {
-            start: IteratorStart::From(vec![1]),
-            direction: IteratorDirection::Forward,
-            limit: 10,
-        },
-        |_| true,
-        |_, value, _| {
-            let value = value.to_vec();
-            async move { Some(value) }
-        },
-        None,
-    )
-    .await;
-    restore_advance();
-    assert!(
-        result.is_err(),
-        "old #304/#302 checked client received uncertified partial rows: {result:?}"
     );
     assert_eq!(
         scan(
@@ -960,59 +714,6 @@ async fn scan_missing_index_is_an_error_not_an_empty_page() {
 }
 
 #[wasm_bindgen_test]
-async fn key_scans_share_exclusive_bounds_and_preserve_legacy_advance_prefix() {
-    let name = database_name();
-    let db = open_database(&name).await.unwrap();
-    let request = || DbCommandRequest::IteratorKey {
-        start: IteratorStart::After(vec![15]),
-        direction: IteratorDirection::Forward,
-        limit: 10,
-    };
-    batch(
-        &db,
-        vec![put(&[10], &[1]), put(&[20], &[2]), put(&[30], &[3])],
-    )
-    .await
-    .unwrap();
-    let result = handle_db_command(
-        &db,
-        STORE_NAME,
-        request(),
-        |_| true,
-        |key, _, _| {
-            let key = key.to_vec();
-            async move { Some(key) }
-        },
-        None,
-    )
-    .await
-    .unwrap();
-    match result {
-        DbCommandResponse::IteratorKey { keys } => assert_eq!(keys, vec![vec![20], vec![30]]),
-        other => panic!("Unexpected key response: {other:?}"),
-    }
-    fail_advance();
-    let result = handle_db_command(
-        &db,
-        STORE_NAME,
-        request(),
-        |_| true,
-        |key, _, _| {
-            let key = key.to_vec();
-            async move { Some(key) }
-        },
-        None,
-    )
-    .await;
-    restore_advance();
-    match result.unwrap() {
-        DbCommandResponse::IteratorKey { keys } => assert_eq!(keys, vec![vec![20]]),
-        other => panic!("unexpected legacy key response: {other:?}"),
-    }
-    remove(db, &name).await;
-}
-
-#[wasm_bindgen_test]
 async fn scan_page_paginates_by_limit_max_bytes_prefix_and_direction() {
     let name = database_name();
     let db = open_database(&name).await.unwrap();
@@ -1030,9 +731,8 @@ async fn scan_page_paginates_by_limit_max_bytes_prefix_and_direction() {
     .unwrap();
 
     // Forward prefix scan limited to 2 rows per page.
-    let first = handle_db_command(
+    let first = command(
         &db,
-        STORE_NAME,
         DbCommandRequest::ScanPage {
             start: IteratorStart::From(b"p/".to_vec()),
             direction: IteratorDirection::Forward,
@@ -1040,9 +740,6 @@ async fn scan_page_paginates_by_limit_max_bytes_prefix_and_direction() {
             limit: 2,
             max_bytes: 1024,
         },
-        |_| true,
-        |_, _, _| async { None },
-        None,
     )
     .await
     .unwrap();
@@ -1059,9 +756,8 @@ async fn scan_page_paginates_by_limit_max_bytes_prefix_and_direction() {
     };
 
     // Second page continues after p/2 and stops at prefix boundary with has_more=false.
-    let second = handle_db_command(
+    let second = command(
         &db,
-        STORE_NAME,
         DbCommandRequest::ScanPage {
             start: IteratorStart::After(last_key),
             direction: IteratorDirection::Forward,
@@ -1069,9 +765,6 @@ async fn scan_page_paginates_by_limit_max_bytes_prefix_and_direction() {
             limit: 2,
             max_bytes: 1024,
         },
-        |_| true,
-        |_, _, _| async { None },
-        None,
     )
     .await
     .unwrap();
@@ -1087,9 +780,8 @@ async fn scan_page_paginates_by_limit_max_bytes_prefix_and_direction() {
     }
 
     // Soft max_bytes cap always yields at least 1 row even when row exceeds max_bytes.
-    let capped = handle_db_command(
+    let capped = command(
         &db,
-        STORE_NAME,
         DbCommandRequest::ScanPage {
             start: IteratorStart::From(b"p/3".to_vec()),
             direction: IteratorDirection::Reverse,
@@ -1097,9 +789,6 @@ async fn scan_page_paginates_by_limit_max_bytes_prefix_and_direction() {
             limit: 10,
             max_bytes: 4,
         },
-        |_| true,
-        |_, _, _| async { None },
-        None,
     )
     .await
     .unwrap();

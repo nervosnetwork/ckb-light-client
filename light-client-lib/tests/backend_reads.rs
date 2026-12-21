@@ -5,12 +5,35 @@ use std::sync::{Arc, Barrier};
 use ckb_light_client_lib::{
     error::{Error, Result},
     storage::{
-        BatchWriter, FilterMapFn, IteratorDirection, IteratorStart, KVPair, ScanControl, Storage,
-        StorageBackend, TakeWhileFn,
+        BatchWriter, IteratorDirection, IteratorStart, ScanControl, Storage, StorageBackend,
     },
 };
 
-fn maintainer_boundaries(checked: bool) {
+fn scan_limited(
+    storage: &Storage,
+    start: &IteratorStart,
+    direction: IteratorDirection,
+    prefix: Option<&[u8]>,
+    limit: usize,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let snapshot = storage.open_read_snapshot()?;
+    let mut rows = Vec::new();
+    snapshot.scan(start, direction, prefix, &mut |key, value| {
+        rows.push((key.to_vec(), value.to_vec()));
+        if rows.len() >= limit {
+            Ok(ScanControl::Break)
+        } else {
+            Ok(ScanControl::Continue)
+        }
+    })?;
+    Ok(rows)
+}
+
+#[test]
+fn maintainer_snapshot_after_missing_boundary() {
     let directory = tempfile::tempdir().unwrap();
     let storage = Storage::new(directory.path());
     let keys = vec![
@@ -64,51 +87,28 @@ fn maintainer_boundaries(checked: bool) {
                         expected.reverse();
                     }
                     expected.truncate(limit);
-                    let rows = if checked {
-                        storage
-                            .try_collect_iterator(
-                                start,
-                                direction,
-                                Box::new(|_| true),
-                                Box::new(|_, v| Some(v.to_vec())),
-                                limit,
-                            )
-                            .unwrap()
-                    } else {
-                        storage.collect_iterator(
-                            start,
-                            direction,
-                            Box::new(|_| true),
-                            Box::new(|_, v| Some(v.to_vec())),
-                            limit,
-                        )
-                    };
-                    let actual = rows
+                    let actual = scan_limited(&storage, &start, direction, None, limit)
+                        .unwrap()
                         .into_iter()
-                        .map(|row| {
-                            assert_eq!(row.key, row.value);
-                            row.key
+                        .map(|(key, value)| {
+                            assert_eq!(key, value);
+                            key
                         })
                         .collect::<Vec<_>>();
-                    assert_eq!(actual,expected,"checked={checked} boundary={boundary:?} direction={direction:?} exclusive={exclusive} limit={limit}");
+                    assert_eq!(
+                        actual, expected,
+                        "boundary={boundary:?} direction={direction:?} exclusive={exclusive} limit={limit}"
+                    );
                     cases += 1;
                 }
             }
         }
     }
-    println!("cross-backend boundary contract checked={checked}: {cases} cases");
-}
-#[test]
-fn maintainer_legacy_after_missing_boundary() {
-    maintainer_boundaries(false);
-}
-#[test]
-fn maintainer_checked_after_missing_boundary() {
-    maintainer_boundaries(true);
+    println!("cross-backend boundary contract: {cases} cases");
 }
 
 #[test]
-fn binary_prefix_pages_continue_at_exact_boundaries_in_both_modes() {
+fn binary_prefix_pages_continue_at_exact_boundaries() {
     let directory = tempfile::tempdir().unwrap();
     let storage = Storage::new(directory.path());
     let keys = vec![
@@ -121,79 +121,44 @@ fn binary_prefix_pages_continue_at_exact_boundaries_in_both_modes() {
         vec![255],
         vec![255, 0],
     ];
-    for checked in [false, true] {
-        for direction in [IteratorDirection::Forward, IteratorDirection::Reverse] {
-            let scan = |start| {
-                if checked {
-                    storage
-                        .try_collect_iterator(
-                            start,
-                            direction,
-                            Box::new(|_| true),
-                            Box::new(|_, value| Some(value.to_vec())),
-                            2,
-                        )
-                        .unwrap()
-                } else {
-                    storage.collect_iterator(
-                        start,
-                        direction,
-                        Box::new(|_| true),
-                        Box::new(|_, value| Some(value.to_vec())),
-                        2,
-                    )
-                }
-            };
-            // Explicit exclusive bounds on an empty database.
-            assert!(scan(IteratorStart::After(vec![0, 0])).is_empty());
-        }
+    for direction in [IteratorDirection::Forward, IteratorDirection::Reverse] {
+        // Explicit exclusive bounds on an empty database.
+        assert!(scan_limited(
+            &storage,
+            &IteratorStart::After(vec![0, 0]),
+            direction,
+            None,
+            2
+        )
+        .unwrap()
+        .is_empty());
     }
     for key in &keys {
         storage.put(key.clone(), key.clone()).unwrap();
     }
-    for checked in [false, true] {
-        for direction in [IteratorDirection::Forward, IteratorDirection::Reverse] {
-            let mut start = IteratorStart::From(match direction {
-                IteratorDirection::Forward => vec![],
-                IteratorDirection::Reverse => vec![255, 255],
-            });
-            let mut actual = Vec::new();
-            for page in 0..5 {
-                let rows = if checked {
-                    storage
-                        .try_collect_iterator(
-                            start,
-                            direction,
-                            Box::new(|_| true),
-                            Box::new(|_, value| Some(value.to_vec())),
-                            2,
-                        )
-                        .unwrap()
-                } else {
-                    storage.collect_iterator(
-                        start,
-                        direction,
-                        Box::new(|_| true),
-                        Box::new(|_, value| Some(value.to_vec())),
-                        2,
-                    )
-                };
-                assert_eq!(rows.len(), if page == 4 { 0 } else { 2 });
-                if rows.is_empty() {
-                    break;
-                }
-                start = IteratorStart::After(rows.last().unwrap().key.clone());
-                actual.extend(rows.into_iter().map(|row| {
-                    assert_eq!(row.key, row.value);
-                    row.key
-                }));
+    for direction in [IteratorDirection::Forward, IteratorDirection::Reverse] {
+        let mut start = IteratorStart::From(match direction {
+            IteratorDirection::Forward => vec![],
+            IteratorDirection::Reverse => vec![255, 255],
+        });
+        let mut actual = Vec::new();
+        for page in 0..5 {
+            let rows = scan_limited(&storage, &start, direction, None, 2).unwrap();
+            assert_eq!(rows.len(), if page == 4 { 0 } else { 2 });
+            if rows.is_empty() {
+                break;
             }
-            let mut expected = keys.clone();
-            if direction == IteratorDirection::Reverse {
-                expected.reverse();
-            }
-            assert_eq!(actual, expected);
+            start = IteratorStart::After(rows.last().unwrap().0.clone());
+            actual.extend(rows.into_iter().map(|(key, value)| {
+                assert_eq!(key, value);
+                key
+            }));
         }
+        let mut expected = keys.clone();
+        if direction == IteratorDirection::Reverse {
+            expected.reverse();
+        }
+        assert_eq!(actual, expected);
     }
 }
 
@@ -203,18 +168,7 @@ fn rows(
     direction: IteratorDirection,
     limit: usize,
 ) -> Vec<(Vec<u8>, Vec<u8>)> {
-    storage
-        .try_collect_iterator(
-            start,
-            direction,
-            Box::new(|key| key.starts_with(&[250])),
-            Box::new(|_, value| Some(value.to_vec())),
-            limit,
-        )
-        .unwrap()
-        .into_iter()
-        .map(|row| (row.key, row.value))
-        .collect()
+    scan_limited(storage, &start, direction, Some(&[250]), limit).unwrap()
 }
 
 #[test]
@@ -225,23 +179,31 @@ fn multikey_order_duplicates_missing_and_empty_values_survive_reopen() {
     storage.put(vec![250, 2], vec![22]).unwrap();
     let keys = vec![vec![250, 2], vec![250, 1], vec![], vec![250, 2]];
     let expected = vec![Some(vec![22]), None, Some(vec![]), Some(vec![22])];
-    assert_eq!(storage.get_many(&keys).unwrap(), expected);
-    assert!(storage.get_many(&[]).unwrap().is_empty());
-    let scanned = storage
-        .try_collect_iterator(
-            IteratorStart::From(vec![]),
-            IteratorDirection::Forward,
-            Box::new(|_| true),
-            Box::new(|_, value| Some(value.to_vec())),
-            10,
-        )
-        .unwrap();
+    let snapshot = storage.open_read_snapshot().unwrap();
+    assert_eq!(snapshot.get_many(&keys).unwrap(), expected);
+    assert!(snapshot.get_many(&[]).unwrap().is_empty());
+    let scanned = scan_limited(
+        &storage,
+        &IteratorStart::From(vec![]),
+        IteratorDirection::Forward,
+        None,
+        10,
+    )
+    .unwrap();
     assert_eq!(scanned.len(), 2);
-    assert!(scanned[0].key.is_empty());
-    assert!(scanned[0].value.is_empty());
+    assert!(scanned[0].0.is_empty());
+    assert!(scanned[0].1.is_empty());
+    drop(snapshot);
     drop(storage);
     let reopened = Storage::new(directory.path());
-    assert_eq!(reopened.get_many(&keys).unwrap(), expected);
+    assert_eq!(
+        reopened
+            .open_read_snapshot()
+            .unwrap()
+            .get_many(&keys)
+            .unwrap(),
+        expected
+    );
 }
 
 #[test]
@@ -271,7 +233,11 @@ fn multikey_snapshot_never_mixes_concurrent_batch_generations() {
         .collect();
     ready.wait();
     for _ in 0..40 {
-        let values = storage.get_many(&keys).unwrap();
+        let values = storage
+            .open_read_snapshot()
+            .unwrap()
+            .get_many(&keys)
+            .unwrap();
         assert_eq!(values.len(), keys.len());
         for group in values.chunks_exact(4) {
             assert_eq!(group[0], values[0], "one read mixed batch generations");
@@ -282,7 +248,11 @@ fn multikey_snapshot_never_mixes_concurrent_batch_generations() {
     }
     handle.join().unwrap();
     assert_eq!(
-        storage.get_many(&[vec![250, 1], vec![250, 2]]).unwrap(),
+        storage
+            .open_read_snapshot()
+            .unwrap()
+            .get_many(&[vec![250, 1], vec![250, 2]])
+            .unwrap(),
         vec![Some(400u64.to_be_bytes().to_vec()); 2]
     );
 }
@@ -359,28 +329,26 @@ fn checked_scan_orders_filters_limits_and_handles_exclusive_missing_boundaries()
         10
     )
     .is_empty());
-    let filtered = storage
-        .try_collect_iterator(
-            IteratorStart::From(vec![250]),
+    let mut filtered = Vec::new();
+    storage
+        .open_read_snapshot()
+        .unwrap()
+        .scan(
+            &IteratorStart::From(vec![250]),
             IteratorDirection::Forward,
-            Box::new(|key| key.starts_with(&[250])),
-            Box::new(|_, value| (value[0] != 10).then(|| vec![value[0] + 1])),
-            1,
+            Some(&[250]),
+            &mut |key, value| {
+                if value[0] != 10 {
+                    filtered.push((key.to_vec(), vec![value[0] + 1]));
+                    return Ok(ScanControl::Break);
+                }
+                Ok(ScanControl::Continue)
+            },
         )
         .unwrap();
     assert_eq!(filtered.len(), 1);
-    assert_eq!(filtered[0].key, vec![250, 20]);
-    assert_eq!(filtered[0].value, vec![21]);
-    assert!(storage
-        .try_collect_iterator(
-            IteratorStart::From(vec![]),
-            IteratorDirection::Forward,
-            Box::new(|_| panic!("zero limit must not invoke a callback")),
-            Box::new(|_, _| panic!("zero limit")),
-            0
-        )
-        .unwrap()
-        .is_empty());
+    assert_eq!(filtered[0].0, vec![250, 20]);
+    assert_eq!(filtered[0].1, vec![21]);
 }
 
 #[test]
@@ -389,26 +357,28 @@ fn scan_values_share_a_snapshot_and_filter_callback_can_read_storage() {
     let storage = Storage::new(directory.path());
     storage.put(vec![250, 1], vec![1]).unwrap();
     storage.put(vec![250, 2], vec![1]).unwrap();
-    let callback = storage.clone();
-    let result = storage
-        .try_collect_iterator(
-            IteratorStart::From(vec![250]),
+    let mut result = Vec::new();
+    storage
+        .open_read_snapshot()
+        .unwrap()
+        .scan(
+            &IteratorStart::From(vec![250]),
             IteratorDirection::Forward,
-            Box::new(|key| key.starts_with(&[250])),
-            Box::new(move |key, value| {
-                assert!(callback.get(key).unwrap().is_some());
+            Some(&[250]),
+            &mut |key, value| {
+                assert!(storage.get(key.to_vec()).unwrap().is_some());
                 if key == [250, 1] {
-                    callback.put(vec![250, 2], vec![2]).unwrap();
+                    storage.put(vec![250, 2], vec![2]).unwrap();
                 }
-                Some(value.to_vec())
-            }),
-            10,
+                result.push((key.to_vec(), value.to_vec()));
+                Ok(ScanControl::Continue)
+            },
         )
         .unwrap();
     assert_eq!(result.len(), 2);
-    assert_eq!(result[0].value, vec![1]);
+    assert_eq!(result[0].1, vec![1]);
     assert_eq!(
-        result[1].value,
+        result[1].1,
         vec![1],
         "scan followed a callback write into a later generation"
     );
@@ -427,47 +397,54 @@ fn large_scan_preserves_single_snapshot_and_stops_at_limit() {
     }
     batch.commit().unwrap();
 
-    // Mutate key #1499 from inside the filter callback while scanning 1500 rows:
+    // Mutate key #1499 from inside the visitor callback while scanning 1500 rows:
     // the scan must still observe the original snapshot value [1].
     let mut last_key = vec![251];
     last_key.extend_from_slice(&1499u32.to_be_bytes());
-    let callback = storage.clone();
-    let last_key_clone = last_key.clone();
-    let all = storage
-        .try_collect_iterator(
-            IteratorStart::From(vec![251]),
+    let mut all = Vec::new();
+    storage
+        .open_read_snapshot()
+        .unwrap()
+        .scan(
+            &IteratorStart::From(vec![251]),
             IteratorDirection::Forward,
-            Box::new(|key| key.starts_with(&[251])),
-            Box::new(move |key, value| {
+            Some(&[251]),
+            &mut |key, value| {
                 if key == [251, 0, 0, 0, 0] {
-                    callback.put(last_key_clone.clone(), vec![2]).unwrap();
+                    storage.put(last_key.clone(), vec![2]).unwrap();
                 }
-                Some(value.to_vec())
-            }),
-            1500,
+                all.push((key.to_vec(), value.to_vec()));
+                Ok(ScanControl::Continue)
+            },
         )
         .unwrap();
     assert_eq!(all.len(), 1500);
-    assert_eq!(all.last().unwrap().value, vec![1]);
+    assert_eq!(all.last().unwrap().1, vec![1]);
     assert_eq!(storage.get(last_key).unwrap(), Some(vec![2]));
 
-    // A bounded scan with limit=5 must stop immediately without scanning the remaining 1495 rows.
-    let scanned = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let scanned_clone = std::sync::Arc::clone(&scanned);
-    let limited = storage
-        .try_collect_iterator(
-            IteratorStart::From(vec![251]),
+    // A bounded scan stopping at 5 rows must stop immediately without scanning the remaining 1495 rows.
+    let mut scanned = 0usize;
+    let mut limited = Vec::new();
+    storage
+        .open_read_snapshot()
+        .unwrap()
+        .scan(
+            &IteratorStart::From(vec![251]),
             IteratorDirection::Forward,
-            Box::new(move |key| {
-                scanned_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                key.starts_with(&[251])
-            }),
-            Box::new(|_, value| Some(value.to_vec())),
-            5,
+            Some(&[251]),
+            &mut |key, value| {
+                scanned += 1;
+                limited.push((key.to_vec(), value.to_vec()));
+                if limited.len() >= 5 {
+                    Ok(ScanControl::Break)
+                } else {
+                    Ok(ScanControl::Continue)
+                }
+            },
         )
         .unwrap();
     assert_eq!(limited.len(), 5);
-    assert_eq!(scanned.load(std::sync::atomic::Ordering::SeqCst), 5);
+    assert_eq!(scanned, 5);
 }
 
 #[cfg(feature = "sqlite")]
@@ -483,12 +460,16 @@ fn sqlite_decode_errors_return_errors_and_leave_the_connection_usable() {
             [],
         )
         .unwrap();
-    assert!(storage.get_many(&[vec![250, 1], vec![250, 2]]).is_err());
-    let result = storage.try_collect_iterator(
-        IteratorStart::From(vec![250]),
+    assert!(storage
+        .open_read_snapshot()
+        .unwrap()
+        .get_many(&[vec![250, 1], vec![250, 2]])
+        .is_err());
+    let result = scan_limited(
+        &storage,
+        &IteratorStart::From(vec![250]),
         IteratorDirection::Forward,
-        Box::new(|key| key.starts_with(&[250])),
-        Box::new(|_, value| Some(value.to_vec())),
+        Some(&[250]),
         10,
     );
     assert!(
@@ -499,22 +480,28 @@ fn sqlite_decode_errors_return_errors_and_leave_the_connection_usable() {
         .execute("DELETE FROM kv_store WHERE key = X'FA02'", [])
         .unwrap();
     assert_eq!(
-        storage.get_many(&[vec![250, 1], vec![250, 2]]).unwrap(),
+        storage
+            .open_read_snapshot()
+            .unwrap()
+            .get_many(&[vec![250, 1], vec![250, 2]])
+            .unwrap(),
         vec![Some(vec![1]), None]
     );
     external
         .execute("ALTER TABLE kv_store RENAME TO unavailable", [])
         .unwrap();
-    assert!(storage.get_many(&[vec![250, 1]]).is_err());
     assert!(storage
-        .try_collect_iterator(
-            IteratorStart::From(vec![250]),
-            IteratorDirection::Forward,
-            Box::new(|_| true),
-            Box::new(|_, value| Some(value.to_vec())),
-            10
-        )
+        .open_read_snapshot()
+        .and_then(|snap| snap.get_many(&[vec![250, 1]]))
         .is_err());
+    assert!(scan_limited(
+        &storage,
+        &IteratorStart::From(vec![250]),
+        IteratorDirection::Forward,
+        None,
+        10,
+    )
+    .is_err());
     external
         .execute("ALTER TABLE unavailable RENAME TO kv_store", [])
         .unwrap();
@@ -528,72 +515,6 @@ fn sqlite_decode_errors_return_errors_and_leave_the_connection_usable() {
         .len(),
         1
     );
-}
-
-// A third-party backend that implements ONLY the preexisting trait methods.
-struct LegacyBackend;
-struct LegacyBatch;
-impl BatchWriter for LegacyBatch {
-    fn put(&mut self, _: &[u8], _: &[u8]) {}
-    fn delete(&mut self, _: &[u8]) {}
-    fn commit(self) -> Result<()> {
-        Ok(())
-    }
-}
-impl StorageBackend for LegacyBackend {
-    type Batch = LegacyBatch;
-    fn get(&self, _: Vec<u8>) -> Result<Option<Vec<u8>>> {
-        Ok(Some(vec![7]))
-    }
-    fn put(&self, _: Vec<u8>, _: Vec<u8>) -> Result<()> {
-        Ok(())
-    }
-    fn delete(&self, _: &[u8]) -> Result<()> {
-        Ok(())
-    }
-    fn batch(&self) -> Self::Batch {
-        LegacyBatch
-    }
-    fn collect_iterator(
-        &self,
-        _: IteratorStart,
-        _: IteratorDirection,
-        _: TakeWhileFn,
-        _: FilterMapFn,
-        _: usize,
-    ) -> Vec<KVPair> {
-        panic!("checked iteration must never delegate to the old collector")
-    }
-}
-
-#[test]
-fn legacy_backend_compiles_and_new_operations_fail_explicitly() {
-    let backend = LegacyBackend;
-    assert_eq!(backend.get(vec![1]).unwrap(), Some(vec![7]));
-    assert!(backend
-        .get_many(&[vec![1]])
-        .err()
-        .unwrap()
-        .to_string()
-        .contains("unsupported"));
-    assert!(backend
-        .open_read_snapshot()
-        .err()
-        .unwrap()
-        .to_string()
-        .contains("unsupported"));
-    assert!(backend
-        .try_collect_iterator(
-            IteratorStart::From(vec![]),
-            IteratorDirection::Forward,
-            Box::new(|_| true),
-            Box::new(|_, value| Some(value.to_vec())),
-            10
-        )
-        .err()
-        .unwrap()
-        .to_string()
-        .contains("unsupported"));
 }
 
 #[test]
