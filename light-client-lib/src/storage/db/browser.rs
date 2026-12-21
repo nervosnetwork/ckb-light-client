@@ -1,7 +1,10 @@
 use std::{
     cell::RefCell,
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use anyhow::{anyhow, bail, Context};
@@ -452,6 +455,7 @@ impl ReadSnapshot for BrowserReadSnapshot<'_> {
 #[derive(Clone)]
 pub struct Storage {
     channel: CommunicationChannel,
+    write_lock: Arc<Mutex<()>>,
 }
 /// We are sure that a single light-client-wasm instance will only run on one thread.
 /// So it's safe to implement [`std::marker::Send`] + [`std::marker::Sync`] for [`crate::storage::db::browser::Storage`]
@@ -481,7 +485,10 @@ impl Storage {
             chan.open_database(path.as_ref().to_str().unwrap());
             DB_INITIALIZED.store(true, std::sync::atomic::Ordering::SeqCst);
         }
-        Self { channel: chan }
+        Self {
+            channel: chan,
+            write_lock: Arc::new(Mutex::new(())),
+        }
     }
 
     pub fn get<K: AsRef<[u8]>>(&self, key: K) -> Result<Option<Vec<u8>>> {
@@ -498,7 +505,8 @@ impl Storage {
     }
 
     pub fn cell(&self, out_point: &OutPoint, _eager_load: bool) -> CellStatus {
-        if let Ok(Some(stored)) = crate::storage::canonical::transaction(self, &out_point.tx_hash())
+        if let Ok(Some(stored)) = crate::storage::engine::StorageEngine::attached(self)
+            .canonical_transaction(&out_point.tx_hash())
         {
             let block_number = stored.number;
             let tx_index = stored.index;
@@ -506,7 +514,7 @@ impl Storage {
             let header = stored.header.into_view();
             let block_hash = header.hash();
             let output_index = out_point.index().unpack();
-            let tx_index = crate::storage::canonical::resolver_index(&tx, tx_index);
+            let tx_index = crate::storage::engine::resolver_index(&tx, tx_index);
             let tx = tx.into_view();
             if let Some(cell_output) = tx.outputs().get(output_index) {
                 let output_data = tx
@@ -609,6 +617,10 @@ impl StorageBackend for Storage {
         Ok(Box::new(BrowserReadSnapshot {
             channel: &self.channel,
         }))
+    }
+
+    fn engine_write_lock(&self) -> Option<&Mutex<()>> {
+        Some(&self.write_lock)
     }
 
     fn try_collect_iterator(
