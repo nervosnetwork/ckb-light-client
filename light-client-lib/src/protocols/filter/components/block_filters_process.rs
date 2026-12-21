@@ -1,6 +1,6 @@
 use crate::protocols::FilterProtocol;
 use crate::protocols::{Status, StatusCode};
-use crate::storage::{canonical::coverage, LightClientStorage};
+use crate::storage::LightClientStorage;
 use crate::utils::network::{prove_or_download_matched_blocks, restore_matched_cache};
 use ckb_constant::sync::INIT_BLOCKS_IN_TRANSIT_PER_PEER;
 use ckb_network::{BoxedCKBProtocolContext, PeerIndex};
@@ -54,7 +54,8 @@ impl<'a> BlockFiltersProcess<'a> {
             return Status::ok();
         };
         let mut matched_blocks = self.filter.peers.matched_blocks().write().await;
-        let revision = match coverage::scripts_revision(&self.filter.storage) {
+        let engine = self.filter.storage.engine();
+        let revision = match engine.scripts_revision() {
             Ok(revision) => revision,
             Err(error) => return StatusCode::InternalError.with_context(error.to_string()),
         };
@@ -85,7 +86,7 @@ impl<'a> BlockFiltersProcess<'a> {
                 min_filtered_block_number
             );
             // Get matched blocks finished, update filter scripts block number
-            let earliest = match coverage::earliest(&self.filter.storage) {
+            let earliest = match engine.earliest_pending_range() {
                 Ok(range) => range,
                 Err(error) => return StatusCode::InternalError.with_context(error.to_string()),
             };
@@ -110,7 +111,7 @@ impl<'a> BlockFiltersProcess<'a> {
             return Status::ok();
         }
 
-        match crate::storage::canonical::anchor_current(&self.filter.storage, &peer_anchor) {
+        match engine.anchor_current(&peer_anchor) {
             Ok(true) => {}
             Ok(false) => {
                 return StatusCode::Ignore.with_context("filter peer anchor is no longer accepted")
@@ -214,8 +215,7 @@ impl<'a> BlockFiltersProcess<'a> {
                 }
             };
 
-        let limit = match coverage::recheck_limit(
-            &self.filter.storage,
+        let limit = match engine.recheck_limit(
             start_number,
             cmp::min(
                 cmp::min(filters_count, expected_block_filter_hashes.len()),
@@ -285,8 +285,7 @@ impl<'a> BlockFiltersProcess<'a> {
             return StatusCode::Ignore.with_context(errmsg);
         };
 
-        if let Err(error) = coverage::save_filters(
-            &self.filter.storage,
+        if let Err(error) = engine.save_filter_range(
             start_number,
             actual_blocks_count as u64,
             possible_match_blocks,
@@ -295,7 +294,7 @@ impl<'a> BlockFiltersProcess<'a> {
             return StatusCode::InternalError.with_context(error.to_string());
         }
         if possible_match_blocks_len != 0 {
-            match coverage::prepare(&self.filter.storage) {
+            match engine.prepare_earliest_range() {
                 Ok(true) => {
                     self.filter.peers.clear_matched_blocks(&mut matched_blocks);
                     return StatusCode::Ignore
@@ -313,24 +312,23 @@ impl<'a> BlockFiltersProcess<'a> {
             Ok(restored) => restored,
             Err(error) => return StatusCode::InternalError.with_context(error.to_string()),
         };
-        let earliest = match coverage::earliest(&self.filter.storage) {
+        let earliest = match engine.earliest_pending_range() {
             Ok(range) => range,
             Err(error) => return StatusCode::InternalError.with_context(error.to_string()),
         };
         if possible_match_blocks_len != 0 {
             if option {
                 if let Some(db_matched_blocks) = earliest {
-                    let blocks =
-                        match coverage::cached_matches(&self.filter.storage, &db_matched_blocks) {
-                            Ok(Some(blocks)) => blocks,
-                            Ok(None) => {
-                                return StatusCode::Ignore
-                                    .with_context("obsolete matched range awaits recheck")
-                            }
-                            Err(error) => {
-                                return StatusCode::InternalError.with_context(error.to_string())
-                            }
-                        };
+                    let blocks = match engine.cached_matches(&db_matched_blocks) {
+                        Ok(Some(blocks)) => blocks,
+                        Ok(None) => {
+                            return StatusCode::Ignore
+                                .with_context("obsolete matched range awaits recheck")
+                        }
+                        Err(error) => {
+                            return StatusCode::InternalError.with_context(error.to_string())
+                        }
+                    };
                     self.filter
                         .peers
                         .add_matched_blocks(&mut matched_blocks, blocks);

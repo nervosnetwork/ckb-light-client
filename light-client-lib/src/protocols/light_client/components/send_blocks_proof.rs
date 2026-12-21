@@ -158,10 +158,12 @@ impl<'a> SendBlocksProofProcess<'a> {
         if pending_bridge.is_none() {
             // The original request slot is retained until this response is drained.
             // A valid old-fork response must neither complete a fetch nor mark it missing.
-            match crate::storage::canonical::anchor_current(
-                self.protocol.storage(),
-                &last_header.header().data(),
-            ) {
+            match self
+                .protocol
+                .storage()
+                .engine()
+                .anchor_current(&last_header.header().data())
+            {
                 Ok(true) => {}
                 Ok(false) => {
                     self.protocol
@@ -281,18 +283,19 @@ impl<'a> SendBlocksProofProcess<'a> {
                 return Status::ok();
             }
             if original_request.should_get_blocks() {
-                let range =
-                    match crate::storage::canonical::coverage::earliest(self.protocol.storage()) {
-                        Ok(range) => range,
-                        Err(error) => {
-                            return StatusCode::InternalError.with_context(error.to_string())
-                        }
-                    };
+                let engine = self.protocol.storage().engine();
+                let range = match engine.earliest_pending_range() {
+                    Ok(range) => range.as_ref().map(
+                        crate::storage::engine::StorageEngine::<&crate::storage::Storage>::to_matched_blocks,
+                    ),
+                    Err(error) => {
+                        return StatusCode::InternalError.with_context(error.to_string())
+                    }
+                };
                 let still_owns_range = match range {
-                    Some(range) => crate::storage::canonical::coverage::scripts_revision(
-                        self.protocol.storage(),
-                    )
-                    .is_ok_and(|revision| original_request.owns_saved_range(&range, revision)),
+                    Some(range) => engine
+                        .scripts_revision()
+                        .is_ok_and(|revision| original_request.owns_saved_range(&range, revision)),
                     None => !original_request.has_saved_range_binding(),
                 };
                 if !still_owns_range {
@@ -305,10 +308,7 @@ impl<'a> SendBlocksProofProcess<'a> {
                     *retire_request = None;
                     return Status::ok();
                 }
-                match crate::storage::canonical::coverage::check_headers(
-                    self.protocol.storage(),
-                    &headers,
-                ) {
+                match engine.check_proved_headers(&headers) {
                     Ok(true) => {}
                     Ok(false) => {
                         self.protocol
@@ -328,7 +328,7 @@ impl<'a> SendBlocksProofProcess<'a> {
                             .peers()
                             .clear_matched_blocks(&mut matched_blocks);
                         return match error {
-                            crate::storage::canonical::coverage::HeaderCheckError::Mismatch => {
+                            crate::storage::engine::HeaderCheckError::Mismatch => {
                                 self.protocol.peers().finish_blocks_proof_request(
                                     self.peer_index,
                                     original_request,
@@ -338,17 +338,16 @@ impl<'a> SendBlocksProofProcess<'a> {
                                 *retire_request = None;
                                 Status::ok()
                             }
-                            crate::storage::canonical::coverage::HeaderCheckError::Storage(
-                                error,
-                            ) => StatusCode::InternalError.with_context(error.to_string()),
+                            crate::storage::engine::HeaderCheckError::Storage(error) => {
+                                StatusCode::InternalError.with_context(error.to_string())
+                            }
                         };
                     }
                 }
             }
             // Record only headers which passed the existing PoW/extra-hash/MMR checks.
             for (header, extension) in headers.iter().zip(extensions.iter()) {
-                if let Err(error) = crate::storage::canonical::store_proved_header(
-                    self.protocol.storage(),
+                if let Err(error) = self.protocol.storage().engine().store_proved_header(
                     &HeaderWithExtension {
                         header: header.data(),
                         extension: extension.clone(),

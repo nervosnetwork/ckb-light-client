@@ -47,39 +47,29 @@ fn checked_scan_propagates_real_corruption_after_a_valid_prefix() {
 
     let storage = Storage {
         db: Arc::new(DB::open(&options, directory.path()).unwrap()),
+        write_lock: Arc::new(Mutex::new(())),
     };
     for direction in [IteratorDirection::Forward, IteratorDirection::Reverse] {
         let start = IteratorStart::From(match direction {
             IteratorDirection::Forward => vec![0],
             IteratorDirection::Reverse => vec![31],
         });
+        let snapshot = storage.open_read_snapshot().unwrap();
         // An intentional one-row page must not advance into later errors.
-        assert_eq!(
-            storage
-                .try_collect_iterator(
-                    start.clone(),
-                    direction,
-                    Box::new(|_| true),
-                    Box::new(|_, value| Some(value.to_vec())),
-                    1
-                )
-                .unwrap()
-                .len(),
-            1
-        );
+        let mut first_row = Vec::new();
+        snapshot
+            .scan(&start, direction, None, &mut |key, value| {
+                first_row.push((key.to_vec(), value.to_vec()));
+                Ok(ScanControl::Break)
+            })
+            .unwrap();
+        assert_eq!(first_row.len(), 1);
         for _ in 0..2 {
-            let seen = Arc::new(AtomicUsize::new(0));
-            let callback_seen = seen.clone();
-            let result = storage.try_collect_iterator(
-                start.clone(),
-                direction,
-                Box::new(|_| true),
-                Box::new(move |_, value| {
-                    callback_seen.fetch_add(1, Ordering::SeqCst);
-                    Some(value.to_vec())
-                }),
-                100,
-            );
+            let seen = AtomicUsize::new(0);
+            let result = snapshot.scan(&start, direction, None, &mut |_, _| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                Ok(ScanControl::Continue)
+            });
             let error = result
                 .err()
                 .expect("corruption must not become successful truncation");

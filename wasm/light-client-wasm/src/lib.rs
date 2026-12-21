@@ -369,7 +369,9 @@ pub fn set_scripts(
         .collect::<Result<Vec<_>, _>>()?;
     debug!("Update scripts, {:?}, {:?}", scripts, command);
 
-    get_chain_service().set_scripts(scripts, command);
+    get_chain_service()
+        .try_set_scripts(scripts, command)
+        .map_err(|err| JsValue::from_str(&err.to_string()))?;
     Ok(())
 }
 

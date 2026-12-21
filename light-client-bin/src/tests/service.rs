@@ -22,13 +22,13 @@ use ckb_light_client_lib::{
         FetchStatus, Order, ScriptStatus, ScriptType, SearchKey, SearchKeyFilter,
         SetScriptsCommand, Status, TransactionWithStatus,
     },
-    storage::{self, HeaderWithExtension, Key, LightClientStorage, StorageBackend},
+    storage::{self, HeaderWithExtension, LightClientStorage, StorageBackend},
 };
 
 use crate::{
     rpc::{
         BlockFilterRpc, ChainRpc, TransactionRpc, RPC_ERROR_CANONICAL_STATE_REBUILD_REQUIRED,
-        RPC_ERROR_CANONICAL_STATE_REPAIR_PENDING, RPC_ERROR_CANONICAL_STATE_RETRY,
+        RPC_ERROR_CANONICAL_STATE_REPAIR_PENDING,
     },
     tests::{
         create_block_filter_rpc, create_chain_rpc, create_peers, create_transaction_rpc,
@@ -864,22 +864,7 @@ fn rpc() {
     assert!(matches!(rv, FetchStatus::Added { .. }));
 
     // test rollback_filtered_transactions
-    // rollback 2 blocks
-    storage.update_filter_scripts(
-        vec![
-            storage::ScriptStatus {
-                script: lock_script1.clone(),
-                script_type: storage::ScriptType::Lock,
-                block_number: total_blocks,
-            },
-            storage::ScriptStatus {
-                script: type_script1.clone(),
-                script_type: storage::ScriptType::Type,
-                block_number: total_blocks,
-            },
-        ],
-        Default::default(),
-    );
+    // rollback 2 blocks (scripts are already synced through block total_blocks - 1 = 254).
     storage.rollback_to_block((total_blocks - 2).into());
 
     let scripts = storage.get_filter_scripts();
@@ -1467,6 +1452,22 @@ fn test_set_scripts_command() {
     )
     .unwrap();
 
+    // Advancing an already-registered script cursor forward is rejected with InvalidParams (#322).
+    let forward_err = rpc
+        .set_scripts(
+            vec![ScriptStatus {
+                script: Script::new_builder()
+                    .args(Bytes::from("abc").pack())
+                    .build()
+                    .into(),
+                script_type: ScriptType::Lock,
+                block_number: 6u64.into(),
+            }],
+            Some(SetScriptsCommand::All),
+        )
+        .unwrap_err();
+    assert_eq!(forward_err.code, ErrorCode::InvalidParams);
+
     rpc.set_scripts(
         vec![ScriptStatus {
             script: Script::new_builder()
@@ -1474,7 +1475,7 @@ fn test_set_scripts_command() {
                 .build()
                 .into(),
             script_type: ScriptType::Lock,
-            block_number: 6u64.into(),
+            block_number: 3u64.into(),
         }],
         Some(SetScriptsCommand::All),
     )
@@ -1834,43 +1835,7 @@ fn test_rpc_query_error_codes_distinguish_live_write_repair_and_invalid_params()
         ..Default::default()
     };
 
-    // 1. Ordinary active background index write (INDEX_WRITING_V1 = [1] with pending matched
-    //    blocks) -> retryable server error (-32001).
-    storage.add_positioned_matched_blocks(1, 1, vec![(1, block_one.hash())]);
-    let index_writing_key = Key::Meta("INDEX_WRITING_V1").into_vec();
-    storage.put(index_writing_key.clone(), vec![1]).unwrap();
-
-    let transactions_error = rpc
-        .get_transactions(make_search_key(), Order::Asc, 10.into(), None)
-        .err()
-        .expect("get_transactions during active write must return retryable server error");
-    assert_eq!(
-        transactions_error.code,
-        ErrorCode::ServerError(RPC_ERROR_CANONICAL_STATE_RETRY)
-    );
-    assert!(transactions_error
-        .message
-        .contains("canonical_state:retry:"));
-
-    let cells_error = rpc
-        .get_cells(make_search_key(), Order::Asc, 10.into(), None)
-        .err()
-        .expect("get_cells during active write must return retryable server error");
-    assert_eq!(
-        cells_error.code,
-        ErrorCode::ServerError(RPC_ERROR_CANONICAL_STATE_RETRY)
-    );
-
-    let capacity_error = rpc
-        .get_cells_capacity(make_search_key())
-        .err()
-        .expect("get_cells_capacity during active write must return retryable server error");
-    assert_eq!(
-        capacity_error.code,
-        ErrorCode::ServerError(RPC_ERROR_CANONICAL_STATE_RETRY)
-    );
-
-    // Malformed caller params still return -32602 InvalidParams even during an active write.
+    // 1. Malformed caller params still return -32602 InvalidParams even when storage is repairing.
     let invalid_transactions_error = rpc
         .get_transactions(make_search_key(), Order::Asc, 0.into(), None)
         .err()
@@ -1899,21 +1864,7 @@ fn test_rpc_query_error_codes_distinguish_live_write_repair_and_invalid_params()
         .expect("get_cells_capacity oversized filter script must return InvalidParams");
     assert_eq!(invalid_capacity_error.code, ErrorCode::InvalidParams);
 
-    // Orphaned INDEX_WRITING_V1 = [1] without any pending matched blocks -> rebuild_required (-32003).
-    let mut matched_range_key = Key::Meta("MATCHED_BLOCKS").into_vec();
-    matched_range_key.extend_from_slice(&1u64.to_be_bytes());
-    storage.delete(&matched_range_key).unwrap();
-    let orphaned_write_error = rpc
-        .get_transactions(make_search_key(), Order::Asc, 10.into(), None)
-        .err()
-        .expect("orphaned INDEX_WRITING_V1=[1] without pending range must return rebuild_required");
-    assert_eq!(
-        orphaned_write_error.code,
-        ErrorCode::ServerError(RPC_ERROR_CANONICAL_STATE_REBUILD_REQUIRED)
-    );
-
-    // Repeating the identical valid queries after the write completes succeeds unchanged.
-    storage.delete(&index_writing_key).unwrap();
+    // Valid queries succeed cleanly while Ready.
     let transactions = rpc
         .get_transactions(make_search_key(), Order::Asc, 10.into(), None)
         .unwrap();
@@ -1925,14 +1876,10 @@ fn test_rpc_query_error_codes_distinguish_live_write_repair_and_invalid_params()
     let capacity = rpc.get_cells_capacity(make_search_key()).unwrap();
     assert_eq!(capacity.capacity.value(), capacity_bytes!(1000).as_u64());
 
-    // 2. Active in-place repair (INDEX_REPAIR_V2 with format markers cleared, matching
-    //    `initialize_repair`) -> repair_pending server error (-32002).
-    let index_format_key = Key::Meta("INDEX_ASSOCIATIONS_V1").into_vec();
-    let recovery_format_key = Key::Meta("INDEX_RECOVERY_V2").into_vec();
-    let index_repair_key = Key::Meta("INDEX_REPAIR_V2").into_vec();
-    storage.delete(&index_format_key).unwrap();
-    storage.delete(&recovery_format_key).unwrap();
-    storage.put(index_repair_key.clone(), vec![1]).unwrap();
+    // 2. Active in-place repair (IndexState::Repairing) -> repair_pending server error (-32002).
+    let meta_key = ckb_light_client_lib::storage::engine::types::chain_index_meta_key();
+    let saved_meta = storage.get(meta_key.clone()).unwrap().unwrap();
+    storage.engine().schedule_recheck(1).unwrap();
     let repair_pending_error = rpc
         .get_transactions(make_search_key(), Order::Asc, 10.into(), None)
         .err()
@@ -1944,32 +1891,41 @@ fn test_rpc_query_error_codes_distinguish_live_write_repair_and_invalid_params()
     assert!(repair_pending_error
         .message
         .contains("canonical_state:repair_pending:"));
+    let cells_repair_error = rpc
+        .get_cells(make_search_key(), Order::Asc, 10.into(), None)
+        .err()
+        .expect("get_cells during repair must return repair_pending");
+    assert_eq!(
+        cells_repair_error.code,
+        ErrorCode::ServerError(RPC_ERROR_CANONICAL_STATE_REPAIR_PENDING)
+    );
+    let capacity_repair_error = rpc
+        .get_cells_capacity(make_search_key())
+        .err()
+        .expect("get_cells_capacity during repair must return repair_pending");
+    assert_eq!(
+        capacity_repair_error.code,
+        ErrorCode::ServerError(RPC_ERROR_CANONICAL_STATE_REPAIR_PENDING)
+    );
 
-    // Unjournaled format loss (missing format markers without INDEX_REPAIR_V2) -> -32003.
-    storage.delete(&index_repair_key).unwrap();
-    let missing_format_error = rpc
+    // 3. Missing/corrupted CHAIN_INDEX_META -> rebuild_required (-32003).
+    storage.delete(&meta_key).unwrap();
+    let missing_meta_error = rpc
         .get_transactions(make_search_key(), Order::Asc, 10.into(), None)
         .err()
-        .expect("unjournaled format loss must return rebuild_required");
+        .expect("missing CHAIN_INDEX_META must return rebuild_required");
     assert_eq!(
-        missing_format_error.code,
+        missing_meta_error.code,
         ErrorCode::ServerError(RPC_ERROR_CANONICAL_STATE_REBUILD_REQUIRED)
     );
-    storage.put(index_format_key, vec![1]).unwrap();
-    storage.put(recovery_format_key, vec![2]).unwrap();
-
-    // 3. Genuine unverified/interrupted index (INDEX_UNCERTAIN_V1 = [1]) -> rebuild_required (-32003).
-    let index_uncertain_key = Key::Meta("INDEX_UNCERTAIN_V1").into_vec();
-    storage.put(index_uncertain_key, vec![1]).unwrap();
-    let rebuild_error = rpc
-        .get_transactions(make_search_key(), Order::Asc, 10.into(), None)
-        .err()
-        .expect("unverified index must return rebuild_required");
-    assert_eq!(
-        rebuild_error.code,
-        ErrorCode::ServerError(RPC_ERROR_CANONICAL_STATE_REBUILD_REQUIRED)
-    );
-    assert!(rebuild_error
+    assert!(missing_meta_error
         .message
         .contains("canonical_state:rebuild_required:"));
+
+    // Restoring meta makes queries succeed again.
+    storage.put(meta_key, saved_meta).unwrap();
+    let transactions = rpc
+        .get_transactions(make_search_key(), Order::Asc, 10.into(), None)
+        .unwrap();
+    assert_eq!(transactions.objects.len(), 1);
 }
