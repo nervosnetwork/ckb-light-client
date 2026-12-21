@@ -1,5 +1,5 @@
 use crate::protocols::{Peers, GET_BLOCKS_PROOF_LIMIT};
-use crate::storage::{canonical, LightClientStorage, Storage};
+use crate::storage::{LightClientStorage, Storage};
 use ckb_network::{CKBProtocolContext, SupportProtocols};
 use ckb_types::{packed, prelude::*, H256};
 use log::{debug, info};
@@ -14,12 +14,13 @@ pub(crate) fn restore_matched_cache(
     peers: &Peers,
     matched: &mut HashMap<H256, (bool, Option<packed::Block>)>,
 ) -> crate::error::Result<bool> {
-    let Some(range) = canonical::coverage::earliest(storage)? else {
+    let engine = storage.engine();
+    let Some(range) = engine.earliest_pending_range()? else {
         let changed = !matched.is_empty();
         peers.clear_matched_blocks(matched);
         return Ok(changed);
     };
-    let Some(blocks) = canonical::coverage::cached_matches(storage, &range)? else {
+    let Some(blocks) = engine.cached_matches(&range)? else {
         let changed = !matched.is_empty();
         peers.clear_matched_blocks(matched);
         return Ok(changed);
@@ -46,16 +47,16 @@ pub(crate) fn index_downloaded_blocks(
     peers: &Peers,
     matched: &mut HashMap<H256, (bool, Option<packed::Block>)>,
 ) -> crate::error::Result<()> {
-    canonical::index_ready(storage)?;
-    if canonical::coverage::prepare(storage)? {
+    let engine = storage.engine();
+    if engine.prepare_earliest_range()? {
         peers.clear_matched_blocks(matched);
         return Ok(());
     }
     restore_matched_cache(storage, peers, matched)?;
-    if storage.get_earliest_matched_blocks().is_none() {
+    if engine.earliest_pending_range()?.is_none() {
         // A validated no-match page can commit before its cursor publication.
         // Resume that publication without requiring another block or response.
-        storage.update_block_number(storage.get_min_filtered_block_number());
+        engine.advance_scanned_block_if_idle(engine.min_filtered_block_number()?)?;
         return Ok(());
     }
     if matched.is_empty() || !peers.all_matched_blocks_downloaded(matched) {
@@ -66,19 +67,19 @@ pub(crate) fn index_downloaded_blocks(
         .filter_map(|(_, block)| block.clone())
         .collect();
     blocks.sort_by_key(|block| Unpack::<u64>::unpack(&block.header().raw().number()));
-    if let Err(error) = canonical::coverage::check_bodies(storage, &blocks) {
+    if let Err(error) = engine.check_range_bodies(&blocks) {
         peers.clear_matched_blocks(matched);
         return Err(error);
     }
     let mut seen = std::collections::HashSet::new();
-    let scripts: std::collections::HashSet<_> = storage
-        .get_filter_scripts()
+    let scripts: std::collections::HashSet<_> = engine
+        .get_scripts()?
         .into_iter()
         .map(|ss| (ss.script, ss.script_type))
         .collect();
     let mut ready = true;
     for block in &blocks {
-        if !canonical::anchor_current(storage, &block.header())? {
+        if !engine.anchor_current(&block.header())? {
             return Ok(());
         }
         for tx in block.transactions() {
@@ -88,13 +89,13 @@ pub(crate) fn index_downloaded_blocks(
                 if seen.contains(&hash) {
                     continue;
                 }
-                let association = canonical::transaction(storage, &hash)?;
+                let association = engine.canonical_transaction(&hash)?;
                 if association.as_ref().is_some_and(|tx| tx.index != u32::MAX) {
                     continue;
                 }
                 // An absent creator was never indexed for our watched history.
                 // A retained legacy creator for a watched output must be re-proved.
-                if let Some((_, _, creator)) = canonical::historical_transaction(storage, &hash)? {
+                if let Some((_, _, creator)) = engine.historical_transaction(&hash)? {
                     let index: u32 = point.index().unpack();
                     if let Some(output) = creator.raw().outputs().get(index as usize) {
                         let watched = scripts
@@ -104,7 +105,7 @@ pub(crate) fn index_downloaded_blocks(
                             });
                         if watched {
                             if let Some(association) = &association {
-                                canonical::queue_ordinal_body(storage, &association.header)?;
+                                engine.queue_ordinal_body(&association.header)?;
                                 ready = false;
                                 continue;
                             }
@@ -123,13 +124,13 @@ pub(crate) fn index_downloaded_blocks(
     if !ready {
         return Ok(());
     }
-    let range = storage
-        .get_earliest_matched_blocks()
+    let range = engine
+        .earliest_pending_range()?
         .ok_or_else(|| crate::error::Error::runtime("missing watched range"))?;
     let expected: std::collections::HashSet<_> = range
-        .blocks
+        .matches
         .iter()
-        .map(|block| block.hash.clone())
+        .map(|entry| entry.block_hash.pack())
         .collect();
     if blocks.len() != expected.len()
         || blocks
@@ -140,26 +141,20 @@ pub(crate) fn index_downloaded_blocks(
             "watched range changed before indexing",
         ));
     }
-    // Keep the range persisted until all block batches and the cursor commit.
-    // A restart can replay an incomplete range; indexing is idempotent.
-    canonical::begin_index(storage)?;
-    for block in blocks {
-        storage.filter_block(block);
+    // Commit each matched block atomically; the final block of the range removes
+    // the pending range, advances script cursors, and completes repair if satisfied.
+    for block in &blocks {
+        engine.index_matched_block(block)?;
     }
-    canonical::finish_index(
-        storage,
-        range.start_number,
-        range.start_number + range.blocks_count - 1,
-    )?;
     peers.clear_matched_blocks(matched);
-    if let Some(next) = storage.get_earliest_matched_blocks() {
-        peers.add_matched_blocks(
-            matched,
-            canonical::coverage::restorable_blocks(storage, &next)?,
-        );
+    if let Some(next) = engine.earliest_pending_range()? {
+        let next_blocks = engine
+            .cached_matches(&next)?
+            .ok_or_else(|| crate::error::Error::runtime("unbound filter range"))?;
+        peers.add_matched_blocks(matched, next_blocks);
     }
-    if storage.get_earliest_matched_blocks().is_none() {
-        storage.update_block_number(storage.get_min_filtered_block_number());
+    if engine.earliest_pending_range()?.is_none() {
+        engine.advance_scanned_block_if_idle(engine.min_filtered_block_number()?)?;
     }
     Ok(())
 }
@@ -204,9 +199,10 @@ pub(crate) fn prove_or_download_matched_blocks(
         let message = packed::LightClientMessage::new_builder()
             .set(content.clone())
             .build();
+        let engine = storage.engine();
         if let (Some(range), Ok(revision)) = (
             storage.get_earliest_matched_blocks(),
-            canonical::coverage::scripts_revision(storage),
+            engine.scripts_revision(),
         ) {
             peers.update_matched_blocks_proof_request(
                 peer_index,

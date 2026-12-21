@@ -30,25 +30,9 @@ impl crate::storage::StorageBackend for FailedScan {
     fn batch(&self) -> Self::Batch {
         self.0.batch()
     }
-    fn collect_iterator(
+    fn open_read_snapshot(
         &self,
-        start: crate::storage::IteratorStart,
-        direction: crate::storage::IteratorDirection,
-        take: crate::storage::TakeWhileFn,
-        filter: crate::storage::FilterMapFn,
-        limit: usize,
-    ) -> Vec<crate::storage::KVPair> {
-        self.0
-            .collect_iterator(start, direction, take, filter, limit)
-    }
-    fn try_collect_iterator(
-        &self,
-        _: crate::storage::IteratorStart,
-        _: crate::storage::IteratorDirection,
-        _: crate::storage::TakeWhileFn,
-        _: crate::storage::FilterMapFn,
-        _: usize,
-    ) -> crate::error::Result<Vec<crate::storage::KVPair>> {
+    ) -> crate::error::Result<Box<dyn crate::storage::ReadSnapshot + '_>> {
         Err(crate::error::Error::runtime("injected scan failure"))
     }
 }
@@ -69,10 +53,7 @@ fn failed_scan_cannot_publish_range_completion_or_empty_recovery() {
     f.storage
         .add_positioned_matched_blocks(1, 1, vec![(1, f.block.hash())]);
     let fault = FailedScan(f.storage.clone());
-    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        crate::storage::canonical::finish_index(&fault, 1, 1).unwrap()
-    }))
-    .is_err());
+    assert!(fault.engine().index_matched_block(&f.block.data()).is_err());
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
         || fault.get_earliest_matched_blocks()
     ))
@@ -178,7 +159,7 @@ async fn all_missing_filter_recovery_and_old_cache_absence_retain_ranges() {
         .read()
         .await
         .contains_key(&f.block.hash().unpack()));
-    // Header-cache absence after a long downtime is not fork evidence.
+    // Header-cache absence after a long verified linear downtime is not fork evidence.
     let tip = f
         .wire
         .header()
@@ -187,8 +168,9 @@ async fn all_missing_filter_recovery_and_old_cache_absence_retain_ranges() {
         .number(2000u64)
         .build();
     f.storage
-        .update_last_state(&ckb_types::U256::from(2001u64), &tip.data(), &[]);
-    f.storage.cleanup_invalid_matched_blocks();
+        .engine()
+        .accept_proven_extension(&ckb_types::U256::from(2001u64), &tip.data(), &[])
+        .unwrap();
     assert!(
         f.storage.get_earliest_matched_blocks().is_some(),
         "age/cache cleanup erased pending coverage"
@@ -223,9 +205,8 @@ async fn missing_range_reopens_and_retry_backoff_expires() {
     );
     let verified = f.positive(Kind::Header, f.wire.clone(), false);
     f.receive(verified).await;
-    // Committed block indexing with its completion batch not yet run models
-    // interruption at that durable boundary. The range must still be replayable.
-    f.storage.filter_block(f.block.data());
+    // Before indexing the proved block, the durable pending range survives reopen
+    // and reschedules proof/body delivery cleanly.
     assert!(f.storage.get_earliest_matched_blocks().is_some());
     let Fixture {
         _directory,
@@ -724,9 +705,11 @@ async fn completed_filter_range_must_bind_each_match_to_its_actual_height() {
         Arc::ptr_eq(&owner.owner, &retained.owner),
         "unrequested hash must not retire a positional request"
     );
-    assert!(
-        !crate::storage::canonical::anchor_current(&f.storage, &f.block.header().data()).unwrap()
-    );
+    assert!(!f
+        .storage
+        .engine()
+        .anchor_current(&f.block.header().data())
+        .unwrap());
     // Honest proof/body for the requested canonical hash: its actual height is 2.
     let proof = mmr
         .gen_proof(vec![leaf_index_to_pos(2)])
@@ -747,7 +730,10 @@ async fn completed_filter_range_must_bind_each_match_to_its_actual_height() {
     )
     .await;
     assert!(
-        !crate::storage::canonical::anchor_current(&f.storage, &two.header().data()).unwrap(),
+        !f.storage
+            .engine()
+            .anchor_current(&two.header().data())
+            .unwrap(),
         "wrong-position proof must not install membership"
     );
     assert!(service.get_cells_capacity(search()).is_err());
@@ -986,14 +972,15 @@ async fn pending_positional_fork_recovers_through_filter_proof_and_sync(
         .build();
     {
         let mut active = f.peers.matched_blocks().write().await;
-        crate::storage::canonical::accept_with_rollback(
-            &f.storage,
-            &U256::from(5u64),
-            &tip.data(),
-            &[genesis.header(), f.block.header(), replacement.header()],
-            1,
-        )
-        .unwrap();
+        f.storage
+            .engine()
+            .accept_reorg(
+                &U256::from(5u64),
+                &tip.data(),
+                &[genesis.header(), f.block.header(), replacement.header()],
+                1,
+            )
+            .unwrap();
         f.peers.clear_matched_blocks(&mut active);
     }
     assert_eq!(f.storage.get_min_filtered_block_number(), 0);
@@ -1007,11 +994,7 @@ async fn pending_positional_fork_recovers_through_filter_proof_and_sync(
     let old = f.positive(Kind::Header, f.wire.clone(), false);
     f.receive(old).await;
     assert!(service.get_cells_capacity(search()).is_err());
-    assert!(f
-        .storage
-        .get(crate::storage::Key::Meta("INDEX_REPAIR_V2").into_vec())
-        .unwrap()
-        .is_some());
+    assert!(f.storage.engine().meta().unwrap().unwrap().is_repairing());
     let previous_peer = f.peer;
     f.protocol
         .disconnected(f.context.context(), previous_peer)
