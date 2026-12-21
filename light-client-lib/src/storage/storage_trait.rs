@@ -4,22 +4,19 @@
 use ckb_types::{
     core::HeaderView,
     packed::{Block, Header, Transaction},
-    prelude::*,
     U256,
 };
 
 use super::{
-    backend::{BatchWriter, StorageBackend},
-    engine::{self, PendingMatch, PendingRange, StorageEngine},
-    BlockNumber, Byte32, CpIndex, HeaderWithExtension, Key, MatchedBlocks, ScriptStatus,
-    SetScriptsCommand, TxIndex, Value, LAST_N_HEADERS_KEY, MIN_FILTERED_BLOCK_NUMBER,
+    backend::StorageBackend, engine::StorageEngine, BlockNumber, Byte32, CpIndex,
+    HeaderWithExtension, MatchedBlocks, ScriptStatus, SetScriptsCommand,
 };
 use crate::error::Result;
 
 /// High-level storage trait that provides business logic backed by [`StorageEngine`].
 ///
-/// Backends only need to implement [`StorageBackend`]; all default methods route
-/// through `StorageEngine::attached(self)`.
+/// Backends only need to implement [`StorageBackend`]; every default method routes
+/// through `StorageEngine::attached(self)` without touching raw KV keys directly.
 pub trait LightClientStorage: StorageBackend {
     /// Attach a [`StorageEngine`] view sharing this backend's write lock.
     fn engine(&self) -> StorageEngine<&Self> {
@@ -96,40 +93,17 @@ pub trait LightClientStorage: StorageBackend {
         blocks_count: u64,
         matched_blocks: Vec<(Byte32, bool)>,
     ) {
-        assert!(!matched_blocks.is_empty());
-        let range = PendingRange {
-            start_number,
-            blocks_count,
-            anchor_header: Vec::new(),
-            scripts_revision: 0,
-            matches: matched_blocks
-                .into_iter()
-                .enumerate()
-                .map(|(offset, (hash, proved))| PendingMatch {
-                    block_number: start_number.saturating_add(offset as u64),
-                    block_hash: hash.unpack(),
-                    indexed: proved,
-                })
-                .collect(),
-        };
-        let encoded = engine::types::encode_record(&range).expect("encode pending range");
-        StorageBackend::put(
-            self,
-            engine::types::pending_range_key(start_number),
-            encoded,
-        )
-        .expect("db put matched blocks should be ok");
+        self.engine()
+            .save_unbound_pending_range(start_number, blocks_count, matched_blocks)
+            .expect("db put matched blocks should be ok");
     }
 
     /// Remove pending matched blocks by start number.
     fn remove_matched_blocks(&self, start_number: u64) {
-        StorageBackend::delete(self, &engine::types::pending_range_key(start_number))
+        self.engine()
+            .delete_pending_range(start_number)
             .expect("delete matched blocks");
     }
-
-    /// Cache absence, age and a peer miss cannot invalidate watched coverage.
-    /// Verified accepted-chain changes perform rollback in the protocol handler.
-    fn cleanup_invalid_matched_blocks(&self) {}
 
     /// Save exact match positions after validating the filter hash chain.
     fn add_positioned_matched_blocks(&self, start: u64, count: u64, matches: Vec<(u64, Byte32)>) {
@@ -198,34 +172,16 @@ pub trait LightClientStorage: StorageBackend {
 
     /// Add fetched header (unverified availability cache).
     fn add_fetched_header(&self, hwe: &HeaderWithExtension) {
-        let mut batch = self.batch();
-        let block_hash = hwe.header.calc_header_hash();
-        batch.put(&Key::BlockHash(&block_hash).into_vec(), &hwe.to_vec());
-        batch.put(
-            &Key::BlockNumber(hwe.header.raw().number().unpack()).into_vec(),
-            block_hash.as_slice(),
-        );
-        batch.commit().expect("batch commit should be ok");
+        self.engine()
+            .save_fetched_header(hwe)
+            .expect("batch commit should be ok");
     }
 
     /// Add fetched transaction (unverified availability cache; never certifies membership).
     fn add_fetched_tx(&self, tx: &Transaction, hwe: &HeaderWithExtension) {
-        let mut batch = self.batch();
-        let block_hash = hwe.header.calc_header_hash();
-        let block_number: u64 = hwe.header.raw().number().unpack();
-        batch.put(&Key::BlockHash(&block_hash).into_vec(), &hwe.to_vec());
-        batch.put(
-            &Key::BlockNumber(block_number).into_vec(),
-            block_hash.as_slice(),
-        );
-        let tx_hash = tx.calc_tx_hash();
-        let tx_index = u32::MAX;
-        let key = Key::TxHash(&tx_hash).into_vec();
-        let value: Vec<u8> = Value::Transaction(block_number, tx_index as TxIndex, tx).into();
-        batch.put(&key, &value);
-        engine::write_tx_provenance(&mut batch, &tx_hash, &hwe.header, false, u32::MAX)
-            .expect("encode unverified provenance");
-        batch.commit().expect("batch commit should be ok");
+        self.engine()
+            .save_fetched_tx(tx, hwe)
+            .expect("batch commit should be ok");
     }
 
     /// Filter and index a proved block atomically.
@@ -274,19 +230,8 @@ pub trait LightClientStorage: StorageBackend {
 
     /// Get last N headers.
     fn get_last_n_headers(&self) -> Vec<(u64, Byte32)> {
-        let key = Key::Meta(LAST_N_HEADERS_KEY).into_vec();
-        StorageBackend::get(self, key)
-            .expect("db get last n headers should be ok")
-            .map(|data| {
-                assert!(data.len().is_multiple_of(40));
-                let mut headers = Vec::with_capacity(data.len() / 40);
-                for part in data.chunks(40) {
-                    let number = u64::from_le_bytes(part[0..8].try_into().unwrap());
-                    let hash = Byte32::from_slice(&part[8..]).expect("byte32 block hash");
-                    headers.push((number, hash));
-                }
-                headers
-            })
+        self.engine()
+            .last_n_headers()
             .expect("last n headers should be inited")
     }
 
@@ -304,9 +249,8 @@ pub trait LightClientStorage: StorageBackend {
 
     /// Update minimum filtered block number.
     fn update_min_filtered_block_number(&self, block_number: BlockNumber) {
-        let key = Key::Meta(MIN_FILTERED_BLOCK_NUMBER).into_vec();
-        let value = block_number.to_le_bytes().to_vec();
-        StorageBackend::put(self, key, value)
+        self.engine()
+            .set_min_filtered_block_number(block_number)
             .expect("db put min filtered block number should be ok");
     }
 
@@ -314,10 +258,10 @@ pub trait LightClientStorage: StorageBackend {
 
     /// Read the legacy historical height cache; this is not accepted-chain membership.
     fn get_block_hash(&self, block_number: BlockNumber) -> Option<Byte32> {
-        StorageBackend::get(self, Key::BlockNumber(block_number).into_vec())
+        self.engine()
+            .historical_block_hash(block_number)
             .ok()
             .flatten()
-            .and_then(|v| Byte32::from_slice(&v).ok())
     }
 
     /// Read historical bytes and position metadata without asserting chain membership.
@@ -327,11 +271,7 @@ pub trait LightClientStorage: StorageBackend {
 
     /// Get header by hash.
     fn get_header(&self, hash: &Byte32) -> Option<HeaderView> {
-        let bytes = StorageBackend::get(self, Key::BlockHash(hash).into_vec()).ok()??;
-        let header = Header::from_slice(bytes.get(..Header::TOTAL_SIZE)?)
-            .ok()?
-            .into_view();
-        (header.hash() == *hash).then_some(header)
+        self.engine().cached_header(hash).ok().flatten()
     }
 
     /// Write last N headers out of band without binding them to the accepted tip.

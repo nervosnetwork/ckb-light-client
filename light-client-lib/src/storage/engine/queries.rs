@@ -15,12 +15,33 @@ use super::{
 use crate::{
     error::{Error, Result},
     storage::{
-        extract_raw_data, IteratorDirection, IteratorStart, Key, KeyPrefix, ReadSnapshot,
-        ScanControl, ScriptType, StorageBackend,
+        decode_cell_key_suffix, decode_tx_key_suffix, extract_raw_data, CellType,
+        IteratorDirection, IteratorStart, Key, KeyPrefix, ReadSnapshot, ScanControl, ScriptType,
+        StorageBackend, CELL_KEY_TAIL_LEN, TX_KEY_TAIL_LEN,
     },
 };
 
 const REPAIR_IN_PROGRESS_MESSAGE: &str = "watched coverage is being reindexed in place";
+const MAX_PREFIX_SEARCH_SIZE: usize = u16::MAX as usize;
+
+/// Borrowed view of a single live cell index row yielded by [`QuerySnapshot::scan_cells`].
+pub struct IndexedCellEntry<'a> {
+    pub raw_key: &'a [u8],
+    pub block_number: u64,
+    pub tx_index: u32,
+    pub output_index: u32,
+    pub tx_hash: packed::Byte32,
+}
+
+/// Borrowed view of a single transaction history index row yielded by [`QuerySnapshot::scan_transactions`].
+pub struct IndexedTxEntry<'a> {
+    pub raw_key: &'a [u8],
+    pub block_number: u64,
+    pub tx_index: u32,
+    pub io_index: u32,
+    pub io_type: CellType,
+    pub tx_hash: packed::Byte32,
+}
 
 /// Validated point-in-time query handle backed by a single native [`ReadSnapshot`].
 ///
@@ -114,6 +135,248 @@ impl QuerySnapshot<'_> {
             }
         }
         Ok(exact_found)
+    }
+
+    /// Stream live cell rows for `scope` (prefix-based) with optional `after_cursor`
+    /// and half-open `block_range` (`[start, end)`), using direct key seeking and early
+    /// break whenever `scope` is an exact registered watched script.
+    pub fn scan_cells<F>(
+        &self,
+        scope: &ScriptKey,
+        direction: IteratorDirection,
+        after_cursor: Option<&[u8]>,
+        block_range: Option<[u64; 2]>,
+        mut visitor: F,
+    ) -> Result<()>
+    where
+        F: FnMut(IndexedCellEntry<'_>) -> Result<ScanControl>,
+    {
+        if matches!(block_range, Some([r0, r1]) if r0 >= r1) {
+            return Ok(());
+        }
+        let (prefix, iter_start) = build_script_scan_options(
+            scope,
+            KeyPrefix::CellLockScript,
+            KeyPrefix::CellTypeScript,
+            direction,
+            after_cursor,
+        )?;
+        let exact_script = if block_range.is_some() {
+            self.is_exact_script_match(scope)?
+        } else {
+            false
+        };
+        let iter_start = narrow_iter_start_for_block_range(
+            iter_start,
+            direction,
+            &prefix,
+            CELL_KEY_TAIL_LEN,
+            after_cursor.is_some(),
+            exact_script,
+            block_range,
+        );
+        self.snapshot
+            .scan(&iter_start, direction, Some(&prefix), &mut |key, value| {
+                let (block_number, tx_index, output_index) = decode_cell_key_suffix(key)
+                    .ok_or_else(|| Error::runtime("invalid watched cell key"))?;
+                if let Some(control) =
+                    check_block_range(block_number, direction, exact_script, block_range)
+                {
+                    return Ok(control);
+                }
+                let tx_hash = packed::Byte32::from_slice(value)
+                    .map_err(|_| Error::runtime("invalid watched transaction hash"))?;
+                visitor(IndexedCellEntry {
+                    raw_key: key,
+                    block_number,
+                    tx_index,
+                    output_index,
+                    tx_hash,
+                })
+            })
+    }
+
+    /// Stream transaction history rows for `scope` (prefix-based) with optional
+    /// `after_cursor` and half-open `block_range` (`[start, end)`), using direct key
+    /// seeking and early break whenever `scope` is an exact registered watched script.
+    pub fn scan_transactions<F>(
+        &self,
+        scope: &ScriptKey,
+        direction: IteratorDirection,
+        after_cursor: Option<&[u8]>,
+        block_range: Option<[u64; 2]>,
+        mut visitor: F,
+    ) -> Result<()>
+    where
+        F: FnMut(IndexedTxEntry<'_>) -> Result<ScanControl>,
+    {
+        if matches!(block_range, Some([r0, r1]) if r0 >= r1) {
+            return Ok(());
+        }
+        let (prefix, iter_start) = build_script_scan_options(
+            scope,
+            KeyPrefix::TxLockScript,
+            KeyPrefix::TxTypeScript,
+            direction,
+            after_cursor,
+        )?;
+        let exact_script = if block_range.is_some() {
+            self.is_exact_script_match(scope)?
+        } else {
+            false
+        };
+        let iter_start = narrow_iter_start_for_block_range(
+            iter_start,
+            direction,
+            &prefix,
+            TX_KEY_TAIL_LEN,
+            after_cursor.is_some(),
+            exact_script,
+            block_range,
+        );
+        self.snapshot
+            .scan(&iter_start, direction, Some(&prefix), &mut |key, value| {
+                let (block_number, tx_index, io_index, io_type) = decode_tx_key_suffix(key)
+                    .ok_or_else(|| Error::runtime("invalid watched transaction key"))?;
+                if let Some(control) =
+                    check_block_range(block_number, direction, exact_script, block_range)
+                {
+                    return Ok(control);
+                }
+                let tx_hash = packed::Byte32::from_slice(value)
+                    .map_err(|_| Error::runtime("invalid watched transaction hash"))?;
+                visitor(IndexedTxEntry {
+                    raw_key: key,
+                    block_number,
+                    tx_index,
+                    io_index,
+                    io_type,
+                    tx_hash,
+                })
+            })
+    }
+
+    /// Return `true` when `(script, script_type)` is indexed at the given
+    /// `(block_number, tx_index, io_index, io_type)` position on this snapshot.
+    pub fn tx_script_matches(
+        &self,
+        script: &packed::Script,
+        script_type: ScriptType,
+        block_number: u64,
+        tx_index: u32,
+        io_index: u32,
+        io_type: CellType,
+    ) -> Result<bool> {
+        let key = match script_type {
+            ScriptType::Lock => {
+                Key::TxLockScript(script, block_number, tx_index, io_index, io_type).into_vec()
+            }
+            ScriptType::Type => {
+                Key::TxTypeScript(script, block_number, tx_index, io_index, io_type).into_vec()
+            }
+        };
+        Ok(self.snapshot.get(&key)?.is_some())
+    }
+}
+
+fn build_script_scan_options(
+    scope: &ScriptKey,
+    lock_prefix: KeyPrefix,
+    type_prefix: KeyPrefix,
+    direction: IteratorDirection,
+    after_cursor: Option<&[u8]>,
+) -> Result<(Vec<u8>, IteratorStart)> {
+    let (script, script_type) = scope.decode()?;
+    let args_len = script.args().len();
+    if args_len > MAX_PREFIX_SEARCH_SIZE {
+        return Err(Error::config(format!(
+            "search_key.script.args len should be less than {MAX_PREFIX_SEARCH_SIZE}"
+        )));
+    }
+    let mut prefix = vec![match script_type {
+        ScriptType::Lock => lock_prefix as u8,
+        ScriptType::Type => type_prefix as u8,
+    }];
+    prefix.extend_from_slice(&extract_raw_data(&script));
+
+    let start = match (direction, after_cursor) {
+        (_, Some(cursor)) => IteratorStart::After(cursor.to_vec()),
+        (IteratorDirection::Forward, None) => IteratorStart::From(prefix.clone()),
+        (IteratorDirection::Reverse, None) => {
+            let mut end = Vec::with_capacity(prefix.len() + (MAX_PREFIX_SEARCH_SIZE - args_len));
+            end.extend_from_slice(&prefix);
+            end.resize(prefix.len() + (MAX_PREFIX_SEARCH_SIZE - args_len), 0xff);
+            IteratorStart::From(end)
+        }
+    };
+    Ok((prefix, start))
+}
+
+fn narrow_iter_start_for_block_range(
+    iter_start: IteratorStart,
+    direction: IteratorDirection,
+    prefix: &[u8],
+    tail_len: usize,
+    has_after_cursor: bool,
+    exact_script: bool,
+    block_range: Option<[u64; 2]>,
+) -> IteratorStart {
+    let Some([r0, r1]) = block_range else {
+        return iter_start;
+    };
+    if !exact_script || r0 >= r1 {
+        return iter_start;
+    }
+    match direction {
+        IteratorDirection::Forward => {
+            let mut min_key = Vec::with_capacity(prefix.len() + 8);
+            min_key.extend_from_slice(prefix);
+            min_key.extend_from_slice(&r0.to_be_bytes());
+            if !has_after_cursor {
+                return IteratorStart::From(min_key);
+            }
+            match iter_start {
+                IteratorStart::After(cursor) if cursor < min_key => IteratorStart::From(min_key),
+                other => other,
+            }
+        }
+        IteratorDirection::Reverse => {
+            let mut max_key = Vec::with_capacity(prefix.len() + 8 + tail_len);
+            max_key.extend_from_slice(prefix);
+            max_key.extend_from_slice(&(r1 - 1).to_be_bytes());
+            max_key.resize(prefix.len() + 8 + tail_len, 0xff);
+            if !has_after_cursor {
+                return IteratorStart::From(max_key);
+            }
+            match iter_start {
+                IteratorStart::After(cursor) if cursor > max_key => IteratorStart::From(max_key),
+                other => other,
+            }
+        }
+    }
+}
+
+fn check_block_range(
+    block_number: u64,
+    direction: IteratorDirection,
+    exact_script: bool,
+    block_range: Option<[u64; 2]>,
+) -> Option<ScanControl> {
+    let [r0, r1] = block_range?;
+    if block_number < r0 {
+        if exact_script && direction == IteratorDirection::Reverse {
+            Some(ScanControl::Break)
+        } else {
+            Some(ScanControl::Continue)
+        }
+    } else if block_number >= r1 {
+        if exact_script && direction == IteratorDirection::Forward {
+            Some(ScanControl::Break)
+        } else {
+            Some(ScanControl::Continue)
+        }
+    } else {
+        None
     }
 }
 

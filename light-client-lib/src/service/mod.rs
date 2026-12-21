@@ -1,24 +1,13 @@
-// Service layer modules
-//
-// This module contains the service layer abstractions and implementations
-// for the CKB Light Client, eliminating code duplication between RPC and WASM.
+//! Service layer abstractions and implementations shared across native RPC and Wasm.
 
+mod chain;
 mod helpers;
-/// Unified Service Layer Implementation
-///
-/// This module contains the business logic for get_cells, get_transactions, get_cells_capacity,
-/// and other methods that were previously duplicated between RPC and WASM implementations.
-///
-/// The Service struct is generic over storage backends via the LightClientStorage trait,
-/// allowing it to work with RocksDB, SQLite, or IndexedDB without code duplication.
-mod impls;
+mod query;
 mod types;
 
-// Re-export types
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests;
+
+pub use chain::{LightClientChainService, LightClientNetworkService};
+pub use query::LightClientService;
 pub use types::*;
-
-// Re-export service implementations
-pub use impls::{LightClientChainService, LightClientNetworkService, LightClientService};
-
-// Helper functions are only used internally by impls module
-// No need to re-export them
