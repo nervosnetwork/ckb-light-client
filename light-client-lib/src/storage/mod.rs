@@ -18,10 +18,13 @@ use ckb_types::{
 mod backend;
 pub(crate) mod canonical;
 mod db;
+pub mod engine;
 mod storage_trait;
 
 // Re-export storage backend trait (low-level KV operations)
-pub use backend::{BatchWriter, FilterMapFn, StorageBackend, TakeWhileFn};
+pub use backend::{
+    BatchWriter, FilterMapFn, ReadSnapshot, ScanControl, ScanVisitor, StorageBackend, TakeWhileFn,
+};
 
 // Re-export storage trait (high-level business logic)
 pub use storage_trait::LightClientStorage;
