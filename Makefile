@@ -41,6 +41,7 @@ test-wasm:
 test-wasm-browser:
 	wasm-pack test --headless --chrome ./wasm/light-client-db-worker/
 	node wasm/light-client-js/tests/browser/run.mjs --runtime wasm/light-client-js/dist/index.js
+	node wasm/light-client-js/tests/browser/run.mjs --runtime wasm/light-client-js/dist/index.js --case wasm/light-client-js/tests/browser/recovery.mjs
 
 coverage-clean:
 	rm -rf "${CARGO_TARGET_DIR}/*.profraw" "${GRCOV_OUTPUT}" "${GRCOV_OUTPUT:.info=}"

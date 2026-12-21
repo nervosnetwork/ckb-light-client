@@ -848,3 +848,310 @@ fn prefix_query_with_longer_sibling_script_and_block_range_scans_both_scripts() 
     let cap = service.get_cells_capacity(make_prefix_key(None)).unwrap();
     assert_eq!(cap.capacity.value(), (4 + 5 + 6) * (10 + 100));
 }
+
+#[test]
+fn type_script_queries_cross_filter_and_exact_block_range_seeking() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::new(dir.path());
+    let genesis = ckb_chain_spec::consensus::ConsensusBuilder::default()
+        .build()
+        .genesis_block()
+        .clone();
+    storage.init_genesis_block(genesis.data());
+
+    let type_script = packed::Script::new_builder()
+        .args(b"udt-type-token".to_vec().pack())
+        .build();
+    let lock_even = packed::Script::new_builder()
+        .args(b"lock-even".to_vec().pack())
+        .build();
+    let lock_odd = packed::Script::new_builder()
+        .args(b"lock-odd-longer".to_vec().pack())
+        .build();
+
+    storage.update_filter_scripts(
+        vec![
+            ScriptStatus {
+                script: type_script.clone(),
+                script_type: crate::storage::ScriptType::Type,
+                block_number: 0,
+            },
+            ScriptStatus {
+                script: lock_even.clone(),
+                script_type: crate::storage::ScriptType::Lock,
+                block_number: 0,
+            },
+            ScriptStatus {
+                script: lock_odd.clone(),
+                script_type: crate::storage::ScriptType::Lock,
+                block_number: 0,
+            },
+        ],
+        SetScriptsCommand::All,
+    );
+
+    let mut parent_hash = genesis.hash();
+    let mut next_number = 1u64;
+    let blocks: Vec<Vec<packed::Transaction>> = (1u64..=20)
+        .map(|n| {
+            let lock = if n % 2 == 0 {
+                lock_even.clone()
+            } else {
+                lock_odd.clone()
+            };
+            vec![TransactionBuilder::default()
+                .output(
+                    packed::CellOutput::new_builder()
+                        .lock(lock)
+                        .type_(Some(type_script.clone()).pack())
+                        .capacity(n * 1_000)
+                        .build(),
+                )
+                .output_data(vec![0xAAu8; n as usize].pack())
+                .build()
+                .data()]
+        })
+        .collect();
+    append_indexed_blocks(&storage, &mut parent_hash, &mut next_number, blocks);
+
+    let (counting, metrics) = CountingStorage::new(storage);
+    let service = LightClientService::new(Arc::new(counting));
+
+    // Query ScriptType::Type cross-filtered by filter.script = lock_even over block_range [8, 13):
+    // blocks 8, 10, 12 match (out of 5 blocks in [8, 13)), and exact-script seeking visits only 6 keys (5 in-range + 1 boundary).
+    for (descending, expected_blocks) in [(false, vec![8u64, 10, 12]), (true, vec![12u64, 10, 8])] {
+        let make_order = || if descending { Order::Desc } else { Order::Asc };
+        let make_key = |grouped: Option<bool>| SearchKey {
+            script: type_script.clone().into(),
+            script_type: ScriptType::Type,
+            group_by_transaction: grouped,
+            filter: Some(SearchKeyFilter {
+                script: Some(lock_even.clone().into()),
+                block_range: Some([8u64.into(), 13u64.into()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        metrics.reset();
+        let cells = service
+            .get_cells(make_key(None), make_order(), 10u32.into(), None)
+            .unwrap();
+        let got: Vec<u64> = cells
+            .objects
+            .iter()
+            .map(|c| c.block_number.value())
+            .collect();
+        assert_eq!(got, expected_blocks);
+        assert_eq!(metrics.cell_snapshot(), (1, 6));
+
+        for grouped in [true, false] {
+            metrics.reset();
+            let txs = service
+                .get_transactions(make_key(Some(grouped)), make_order(), 10u32.into(), None)
+                .unwrap();
+            let got_tx: Vec<u64> = txs
+                .objects
+                .iter()
+                .map(|tx| match tx {
+                    Tx::Grouped(t) => t.block_number.value(),
+                    Tx::Ungrouped(t) => t.block_number.value(),
+                })
+                .collect();
+            assert_eq!(got_tx, expected_blocks);
+            assert_eq!(metrics.snapshot(), (1, 6));
+        }
+    }
+
+    // get_cells_capacity with ScriptType::Type + Lock script filter + data_len + capacity_range + script_len_range.
+    metrics.reset();
+    let cap = service
+        .get_cells_capacity(SearchKey {
+            script: type_script.clone().into(),
+            script_type: ScriptType::Type,
+            filter: Some(SearchKeyFilter {
+                script: Some(lock_even.clone().into()),
+                script_len_range: Some([
+                    (33 + lock_even.args().len() as u64).into(),
+                    (33 + lock_even.args().len() as u64 + 1).into(),
+                ]),
+                output_data_len_range: Some([10u64.into(), 13u64.into()]),
+                output_capacity_range: Some([10_000u64.into(), 13_000u64.into()]),
+                block_range: Some([8u64.into(), 13u64.into()]),
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    // Blocks 10 and 12 satisfy all filters (block 8 has data_len=8 < 10 and capacity=8000 < 10000).
+    assert_eq!(cap.capacity.value(), (10 + 12) * 1_000);
+    assert_eq!(metrics.cell_snapshot(), (1, 6));
+}
+
+#[test]
+fn block_range_with_out_of_range_after_cursor_and_extreme_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::new(dir.path());
+    let genesis = ckb_chain_spec::consensus::ConsensusBuilder::default()
+        .build()
+        .genesis_block()
+        .clone();
+    storage.init_genesis_block(genesis.data());
+
+    let lock_script = packed::Script::new_builder()
+        .args(b"cursor-clamp-test".to_vec().pack())
+        .build();
+    storage.update_filter_scripts(
+        vec![ScriptStatus {
+            script: lock_script.clone(),
+            script_type: crate::storage::ScriptType::Lock,
+            block_number: 0,
+        }],
+        SetScriptsCommand::All,
+    );
+
+    let mut parent_hash = genesis.hash();
+    let mut next_number = 1u64;
+    let blocks: Vec<Vec<packed::Transaction>> = (1u64..=30)
+        .map(|n| {
+            vec![TransactionBuilder::default()
+                .output(
+                    packed::CellOutput::new_builder()
+                        .lock(lock_script.clone())
+                        .capacity(n * 100)
+                        .build(),
+                )
+                .output_data(packed::Bytes::default())
+                .build()
+                .data()]
+        })
+        .collect();
+    append_indexed_blocks(&storage, &mut parent_hash, &mut next_number, blocks);
+
+    let (counting, metrics) = CountingStorage::new(storage);
+    let service = LightClientService::new(Arc::new(counting));
+
+    // Obtain a real cursor at block 2 (Asc) and at block 29 (Desc).
+    let early_cursor = service
+        .get_cells(
+            SearchKey {
+                script: lock_script.clone().into(),
+                script_type: ScriptType::Lock,
+                ..Default::default()
+            },
+            Order::Asc,
+            2u32.into(),
+            None,
+        )
+        .unwrap()
+        .last_cursor;
+    let late_cursor = service
+        .get_cells(
+            SearchKey {
+                script: lock_script.clone().into(),
+                script_type: ScriptType::Lock,
+                ..Default::default()
+            },
+            Order::Desc,
+            2u32.into(),
+            None,
+        )
+        .unwrap()
+        .last_cursor;
+
+    // Passing block-2 cursor with Asc block_range [15, 18) must clamp forward to block 15
+    // (skipping blocks 3..15 -> only 4 keys examined: 15, 16, 17 + boundary 18).
+    metrics.reset();
+    let clamped_asc = service
+        .get_cells(
+            SearchKey {
+                script: lock_script.clone().into(),
+                script_type: ScriptType::Lock,
+                filter: Some(SearchKeyFilter {
+                    block_range: Some([15u64.into(), 18u64.into()]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Order::Asc,
+            10u32.into(),
+            Some(early_cursor),
+        )
+        .unwrap();
+    assert_eq!(
+        clamped_asc
+            .objects
+            .iter()
+            .map(|c| c.block_number.value())
+            .collect::<Vec<_>>(),
+        vec![15, 16, 17]
+    );
+    assert_eq!(metrics.cell_snapshot(), (1, 4));
+
+    // Passing block-29 cursor with Desc block_range [15, 18) must clamp down to block 17
+    // (skipping blocks 18..29 -> only 4 keys examined: 17, 16, 15 + boundary 14).
+    metrics.reset();
+    let clamped_desc = service
+        .get_cells(
+            SearchKey {
+                script: lock_script.clone().into(),
+                script_type: ScriptType::Lock,
+                filter: Some(SearchKeyFilter {
+                    block_range: Some([15u64.into(), 18u64.into()]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Order::Desc,
+            10u32.into(),
+            Some(late_cursor),
+        )
+        .unwrap();
+    assert_eq!(
+        clamped_desc
+            .objects
+            .iter()
+            .map(|c| c.block_number.value())
+            .collect::<Vec<_>>(),
+        vec![17, 16, 15]
+    );
+    assert_eq!(metrics.cell_snapshot(), (1, 4));
+
+    // Extreme bounds: [0, 1) (empty for this lock) and [0, u64::MAX) (all 30 blocks, no overflow).
+    let zero_to_one = service
+        .get_cells(
+            SearchKey {
+                script: lock_script.clone().into(),
+                script_type: ScriptType::Lock,
+                filter: Some(SearchKeyFilter {
+                    block_range: Some([0u64.into(), 1u64.into()]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Order::Desc,
+            10u32.into(),
+            None,
+        )
+        .unwrap();
+    assert!(zero_to_one.objects.is_empty());
+
+    let full_desc = service
+        .get_cells(
+            SearchKey {
+                script: lock_script.into(),
+                script_type: ScriptType::Lock,
+                filter: Some(SearchKeyFilter {
+                    block_range: Some([0u64.into(), u64::MAX.into()]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Order::Desc,
+            50u32.into(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(full_desc.objects.len(), 30);
+    assert_eq!(full_desc.objects[0].block_number.value(), 30);
+    assert_eq!(full_desc.objects[29].block_number.value(), 1);
+}
