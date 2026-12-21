@@ -47,6 +47,7 @@ fn checked_scan_propagates_real_corruption_after_a_valid_prefix() {
 
     let storage = Storage {
         db: Arc::new(DB::open(&options, directory.path()).unwrap()),
+        write_lock: Arc::new(Mutex::new(())),
     };
     for direction in [IteratorDirection::Forward, IteratorDirection::Reverse] {
         let start = IteratorStart::From(match direction {

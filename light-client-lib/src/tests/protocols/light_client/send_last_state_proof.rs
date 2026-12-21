@@ -2117,16 +2117,23 @@ async fn test_with_reorg_blocks(param: ReorgTestParameter) {
     }
 
     if param.investigation_linear {
-        use crate::storage::{BatchWriter, StorageBackend};
+        use crate::storage::HeaderWithExtension;
         let old = chain
             .shared()
             .snapshot()
             .get_header_by_number(prev_last_number - 1)
             .unwrap();
-        let mut batch = storage.batch();
-        crate::storage::canonical::member(&mut batch, &old.data());
-        batch.commit().unwrap();
-        assert!(crate::storage::canonical::query_context(storage).is_ok());
+        storage
+            .engine()
+            .store_proved_header(
+                &HeaderWithExtension {
+                    header: old.data(),
+                    extension: None,
+                },
+                &storage.get_tip_header(),
+            )
+            .unwrap();
+        assert!(storage.engine().open_query_snapshot(None, false).is_ok());
     }
 
     if let Some(tx) = &transfer {
@@ -2476,15 +2483,22 @@ async fn test_with_reorg_blocks(param: ReorgTestParameter) {
                     }));
                 }
 
-                use crate::storage::{BatchWriter, StorageBackend};
+                use crate::storage::{engine::types::canonical_member_key, HeaderWithExtension};
                 let previous_parent = snapshot
                     .get_header_by_number(prev_last_number - 1)
                     .expect("accepted tip parent");
-                let mut batch = storage.batch();
-                crate::storage::canonical::member(&mut batch, &previous_parent.data());
-                batch.commit().unwrap();
+                storage
+                    .engine()
+                    .store_proved_header(
+                        &HeaderWithExtension {
+                            header: previous_parent.data(),
+                            extension: None,
+                        },
+                        &storage.get_tip_header(),
+                    )
+                    .unwrap();
                 assert!(storage
-                    .get(crate::storage::canonical::member_key(prev_last_number - 1))
+                    .get(canonical_member_key(prev_last_number - 1))
                     .unwrap()
                     .is_some());
 
@@ -2539,7 +2553,7 @@ async fn test_with_reorg_blocks(param: ReorgTestParameter) {
                     assert!(protocol.peers().pending_continuity(peer_index).is_some());
                     assert!(
                         storage
-                            .get(crate::storage::canonical::member_key(prev_last_number - 1))
+                            .get(canonical_member_key(prev_last_number - 1))
                             .unwrap()
                             .is_some(),
                         "membership remains live until replacement work is authenticated"
@@ -2560,7 +2574,7 @@ async fn test_with_reorg_blocks(param: ReorgTestParameter) {
                     .is_none());
                 assert!(
                     storage
-                        .get(crate::storage::canonical::member_key(prev_last_number - 1))
+                        .get(canonical_member_key(prev_last_number - 1))
                         .unwrap()
                         .is_none(),
                     "successful recovery invalidates old sparse membership"
@@ -2606,10 +2620,10 @@ async fn test_with_reorg_blocks(param: ReorgTestParameter) {
                         .is_some(),
                     "missing genesis inclusion is not replacement-work evidence"
                 );
-                assert!(storage
-                    .get(crate::storage::Key::Meta("INDEX_UNCERTAIN_V1").into_vec())
-                    .unwrap()
-                    .is_none());
+                assert_eq!(
+                    storage.engine().meta().unwrap().map(|m| m.state),
+                    Some(crate::storage::engine::IndexState::Ready)
+                );
             }
             return;
         }
@@ -2651,10 +2665,10 @@ async fn test_with_reorg_blocks(param: ReorgTestParameter) {
                 Unpack::<u64>::unpack(&storage.get_tip_header().raw().number()),
                 prev_last_number
             );
-            assert!(storage
-                .get(crate::storage::Key::Meta("INDEX_UNCERTAIN_V1").into_vec())
-                .unwrap()
-                .is_none());
+            assert_eq!(
+                storage.engine().meta().unwrap().map(|m| m.state),
+                Some(crate::storage::engine::IndexState::Ready)
+            );
             // A missing bridge is recoverable and must not claim any public miss.
             let miss = packed::SendBlocksProofV1::new_builder()
                 .last_header(last_header.clone())
@@ -2796,15 +2810,15 @@ async fn test_with_reorg_blocks(param: ReorgTestParameter) {
         if param.investigation_linear {
             assert!(prove_state.get_reorg_last_headers().is_empty());
             assert_eq!(storage.get_tip_header().into_view().number(), last_number);
-            let uncertain = storage
-                .get(crate::storage::Key::Meta("INDEX_UNCERTAIN_V1").into_vec())
-                .unwrap();
+            let state = storage.engine().meta().unwrap().map(|m| m.state);
             let member = storage
-                .get(crate::storage::canonical::member_key(prev_last_number - 1))
+                .get(crate::storage::engine::types::canonical_member_key(
+                    prev_last_number - 1,
+                ))
                 .unwrap();
-            eprintln!("linear verified extension: old={}, new={}, recent={}, reorg={}, uncertainty={:?}, previous sparse member retained={}",
+            eprintln!("linear verified extension: old={}, new={}, recent={}, reorg={}, state={:?}, previous sparse member retained={}",
                 prev_last_number, last_number, prove_state.get_last_headers().len(),
-                prove_state.get_reorg_last_headers().len(), uncertain, member.is_some());
+                prove_state.get_reorg_last_headers().len(), state, member.is_some());
             // Feasibility check only: the existing MMR format can certify the exact old tip.
             use ckb_merkle_mountain_range::{leaf_index_to_mmr_size, leaf_index_to_pos};
             use ckb_types::utilities::merkle_mountain_range::MMRProof;
@@ -2833,8 +2847,9 @@ async fn test_with_reorg_blocks(param: ReorgTestParameter) {
                 )
                 .unwrap());
             eprintln!("continuity feasibility: exact old-tip MMR inclusion passes; same-height changed-header digest fails");
-            assert!(
-                uncertain.is_none(),
+            assert_eq!(
+                state,
+                Some(crate::storage::engine::IndexState::Ready),
                 "normal linear downtime must not permanently poison watched queries"
             );
             assert!(
@@ -2984,10 +2999,10 @@ async fn test_with_reorg_blocks(param: ReorgTestParameter) {
         if rollback_blocks_count > last_n_blocks {
             assert_eq!(storage.get_min_filtered_block_number(), 0);
             assert!(storage.get_earliest_matched_blocks().is_none());
-            assert!(storage
-                .get(crate::storage::Key::Meta("INDEX_UNCERTAIN_V1").into_vec())
-                .unwrap()
-                .is_none());
+            assert_eq!(
+                storage.engine().meta().unwrap().map(|m| m.state),
+                Some(crate::storage::engine::IndexState::Ready)
+            );
             return;
         }
         let no_reorg = rollback_blocks_count == 0;

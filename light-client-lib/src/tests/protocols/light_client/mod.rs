@@ -686,15 +686,17 @@ async fn test_light_client_get_idle_matched_blocks() {
     let proved_block_hash = proved_header.hash();
     // Explicit trusted scheduler checkpoint. A cached boolean alone is not
     // authenticated membership or a durable watched coverage obligation.
-    crate::storage::canonical::store_proved_header(
-        chain.client_storage(),
-        &crate::storage::HeaderWithExtension {
-            header: proved_header.data(),
-            extension: None,
-        },
-        &chain.client_storage().get_tip_header(),
-    )
-    .unwrap();
+    chain
+        .client_storage()
+        .engine()
+        .store_proved_header(
+            &crate::storage::HeaderWithExtension {
+                header: proved_header.data(),
+                extension: None,
+            },
+            &chain.client_storage().get_tip_header(),
+        )
+        .unwrap();
     chain.client_storage().add_positioned_matched_blocks(
         1,
         2,

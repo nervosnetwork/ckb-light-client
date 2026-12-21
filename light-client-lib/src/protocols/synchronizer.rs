@@ -72,15 +72,13 @@ impl CKBProtocolHandler for SyncProtocol {
                 let new_block = reader.to_entity().block();
                 let block_hash = new_block.header().calc_header_hash();
                 let block_hash_key = block_hash.unpack();
-                let ordinal_pending =
-                    match crate::storage::canonical::needs_ordinal_body(&self.storage, &block_hash)
-                    {
-                        Ok(pending) => pending,
-                        Err(error) => {
-                            warn!("ordinal recovery read failed: {error}");
-                            return;
-                        }
-                    };
+                let ordinal_pending = match self.storage.engine().needs_ordinal_body(&block_hash) {
+                    Ok(pending) => pending,
+                    Err(error) => {
+                        warn!("ordinal recovery read failed: {error}");
+                        return;
+                    }
+                };
                 let mut body_validated = false;
                 // The proof state can change after releasing the read lock. Recheck it
                 // under the write lock and validate before caching if it became proved.
@@ -122,9 +120,7 @@ impl CKBProtocolHandler for SyncProtocol {
                 };
                 // Serialize provenance writes with accepted-chain rollback too.
                 if ordinal_pending {
-                    if let Err(error) =
-                        crate::storage::canonical::recover_ordinals(&self.storage, &new_block)
-                    {
+                    if let Err(error) = self.storage.engine().recover_ordinals(&new_block) {
                         warn!("ordinal body rejected: {error}");
                         return;
                     }

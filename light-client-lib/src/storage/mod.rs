@@ -16,12 +16,14 @@ use ckb_types::{
 };
 
 mod backend;
-pub(crate) mod canonical;
 mod db;
+pub mod engine;
 mod storage_trait;
 
 // Re-export storage backend trait (low-level KV operations)
-pub use backend::{BatchWriter, FilterMapFn, StorageBackend, TakeWhileFn};
+pub use backend::{
+    BatchWriter, FilterMapFn, ReadSnapshot, ScanControl, ScanVisitor, StorageBackend, TakeWhileFn,
+};
 
 // Re-export storage trait (high-level business logic)
 pub use storage_trait::LightClientStorage;
@@ -43,7 +45,6 @@ use crate::{
 pub const LAST_STATE_KEY: &str = "LAST_STATE";
 const GENESIS_BLOCK_KEY: &str = "GENESIS_BLOCK";
 const FILTER_SCRIPTS_KEY: &str = "FILTER_SCRIPTS";
-const FILTER_SCRIPT_STARTS_KEY: &str = "FILTER_SCRIPT_STARTS_V1:";
 const MATCHED_FILTER_BLOCKS_KEY: &str = "MATCHED_BLOCKS";
 const MIN_FILTERED_BLOCK_NUMBER: &str = "MIN_FILTERED_NUMBER";
 const LAST_N_HEADERS_KEY: &str = "LAST_N_HEADERS";
@@ -250,7 +251,7 @@ impl StorageWithChainData {
 impl HeaderProvider for StorageWithChainData {
     fn get_header(&self, hash: &Byte32) -> Option<HeaderView> {
         let header = self.get_cached_header(hash)?;
-        match canonical::anchor_current(&self.storage, &header.data()) {
+        match self.storage.engine().anchor_current(&header.data()) {
             Ok(true) => Some(header),
             Ok(false) => {
                 // Cached historical bytes cannot satisfy a resolver dependency.
@@ -305,6 +306,7 @@ pub type TxIndex = u32;
 pub type CpIndex = u32;
 pub type OutputIndex = u32;
 pub type CellIndex = u32;
+#[derive(Clone, Copy)]
 pub enum CellType {
     Input,
     Output,
@@ -450,11 +452,6 @@ fn append_key(
     encoded.extend_from_slice(&block_number.to_be_bytes());
     encoded.extend_from_slice(&tx_index.to_be_bytes());
     encoded.extend_from_slice(&io_index.to_be_bytes());
-}
-
-fn parse_matched_blocks(data: &[u8]) -> (u64, Vec<(Byte32, bool)>) {
-    let range = canonical::coverage::decode(data).expect("stored pending coverage");
-    (range.count, range.blocks)
 }
 
 // a helper fn extracts script fields raw data
