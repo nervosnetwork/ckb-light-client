@@ -805,3 +805,121 @@ async fn scan_page_paginates_by_limit_max_bytes_prefix_and_direction() {
 
     remove(db, &name).await;
 }
+
+#[wasm_bindgen_test]
+async fn custom_store_read_snapshot_serves_interleaved_reads_and_scans_and_rejects_writes() {
+    let name = database_name();
+    let db = open_database(&name).await.unwrap();
+    batch(
+        &db,
+        vec![
+            put(b"snap/1", b"v1"),
+            put(b"snap/2", b"v2"),
+            put(b"snap/3", b"v3"),
+        ],
+    )
+    .await
+    .unwrap();
+
+    let tran = db
+        .transaction(&[STORE_NAME], TransactionMode::ReadOnly)
+        .unwrap();
+    let store = tran.object_store(STORE_NAME).unwrap();
+
+    // 1. Batch write inside a snapshot transaction must be rejected explicitly.
+    assert!(handle_db_command(
+        &db,
+        STORE_NAME,
+        DbCommandRequest::Batch {
+            operations: vec![put(b"snap/4", b"v4")],
+        },
+        Some(store.clone()),
+    )
+    .await
+    .is_err());
+
+    // 2. Interleaved Read + paginated ScanPage share the same ReadOnly ObjectStore.
+    let first_page = handle_db_command(
+        &db,
+        STORE_NAME,
+        DbCommandRequest::ScanPage {
+            start: IteratorStart::From(b"snap/".to_vec()),
+            direction: IteratorDirection::Forward,
+            prefix: Some(b"snap/".to_vec()),
+            limit: 1,
+            max_bytes: 1024,
+        },
+        Some(store.clone()),
+    )
+    .await
+    .unwrap();
+    let cursor = match first_page {
+        DbCommandResponse::ScanPage { kvs, has_more } => {
+            assert!(has_more);
+            assert_eq!(kvs.len(), 1);
+            assert_eq!(kvs[0].key, b"snap/1");
+            assert_eq!(kvs[0].value, b"v1");
+            kvs[0].key.clone()
+        }
+        other => panic!("unexpected first page: {other:?}"),
+    };
+
+    let point = handle_db_command(
+        &db,
+        STORE_NAME,
+        DbCommandRequest::Read {
+            keys: vec![b"snap/3".to_vec(), b"snap/missing".to_vec()],
+        },
+        Some(store.clone()),
+    )
+    .await
+    .unwrap();
+    match point {
+        DbCommandResponse::Read { values } => {
+            assert_eq!(values, vec![Some(b"v3".to_vec()), None]);
+        }
+        other => panic!("unexpected point read: {other:?}"),
+    }
+
+    let rest = handle_db_command(
+        &db,
+        STORE_NAME,
+        DbCommandRequest::ScanPage {
+            start: IteratorStart::After(cursor),
+            direction: IteratorDirection::Forward,
+            prefix: Some(b"snap/".to_vec()),
+            limit: 10,
+            max_bytes: 1024,
+        },
+        Some(store.clone()),
+    )
+    .await
+    .unwrap();
+    match rest {
+        DbCommandResponse::ScanPage { kvs, has_more } => {
+            assert!(!has_more);
+            assert_eq!(
+                kvs.iter().map(|kv| kv.key.as_slice()).collect::<Vec<_>>(),
+                vec![b"snap/2".as_slice(), b"snap/3".as_slice()]
+            );
+        }
+        other => panic!("unexpected remaining page: {other:?}"),
+    }
+
+    // 3. Direct Put against the ReadOnly snapshot store must fail.
+    assert!(handle_db_command(
+        &db,
+        STORE_NAME,
+        DbCommandRequest::Put {
+            kvs: vec![KVPair {
+                key: b"snap/4".to_vec(),
+                value: b"v4".to_vec(),
+            }],
+        },
+        Some(store),
+    )
+    .await
+    .is_err());
+
+    remove(db, &name).await;
+}

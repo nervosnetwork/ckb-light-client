@@ -7,7 +7,7 @@ use ckb_chain_spec::consensus::ConsensusBuilder;
 use ckb_types::{
     core::{self, BlockView, EpochNumberWithFraction},
     packed,
-    prelude::{Builder, Entity, Pack, PackVec},
+    prelude::{Builder, Entity, Pack, PackVec, Unpack},
     U256,
 };
 
@@ -1263,5 +1263,531 @@ fn genesis_intra_block_spend_removes_spent_output() {
     assert_eq!(
         live_cell_tx_hashes(&engine, &script_b, ScriptType::Lock),
         vec![tx_b.hash()]
+    );
+}
+
+#[test]
+fn type_script_indexing_intra_block_spend_and_rollback_restore() {
+    let (_dir, engine, genesis) = setup_engine();
+    let lock_a = test_script(b"lock-a");
+    let type_t = test_script(b"type-t");
+    let lock_b = test_script(b"lock-b");
+
+    engine
+        .set_scripts(
+            vec![
+                ScriptStatus {
+                    script: lock_a.clone(),
+                    script_type: ScriptType::Lock,
+                    block_number: 0,
+                },
+                ScriptStatus {
+                    script: type_t.clone(),
+                    script_type: ScriptType::Type,
+                    block_number: 0,
+                },
+            ],
+            SetScriptsCommand::All,
+        )
+        .unwrap();
+
+    // Block 1 creates pre-fork cell C1 with both lock_a and type_t.
+    let tx_c1 = core::TransactionBuilder::default()
+        .output(
+            packed::CellOutput::new_builder()
+                .lock(lock_a.clone())
+                .type_(Some(type_t.clone()).pack())
+                .capacity(1_000)
+                .build(),
+        )
+        .output_data(packed::Bytes::default())
+        .build();
+    let b1 = build_block(1, genesis.hash(), vec![tx_c1.clone()]);
+
+    // Block 2 creates C2 (lock_a + type_t) in tx0, then tx1 spends BOTH C1 (pre-fork)
+    // and C2 (intra-block!) into an unwatched lock_b output.
+    let tx_c2 = core::TransactionBuilder::default()
+        .output(
+            packed::CellOutput::new_builder()
+                .lock(lock_a.clone())
+                .type_(Some(type_t.clone()).pack())
+                .capacity(2_000)
+                .build(),
+        )
+        .output_data(packed::Bytes::default())
+        .build();
+    let tx_spend_both = core::TransactionBuilder::default()
+        .input(packed::CellInput::new(
+            packed::OutPoint::new(tx_c1.hash(), 0),
+            0,
+        ))
+        .input(packed::CellInput::new(
+            packed::OutPoint::new(tx_c2.hash(), 0),
+            0,
+        ))
+        .output(
+            packed::CellOutput::new_builder()
+                .lock(lock_b)
+                .capacity(2_900)
+                .build(),
+        )
+        .output_data(packed::Bytes::default())
+        .build();
+    let b2 = build_block(2, b1.hash(), vec![tx_c2.clone(), tx_spend_both.clone()]);
+
+    let rev = engine.meta().unwrap().unwrap().scripts_revision;
+    engine
+        .accept_linear_tip(&U256::from(1u64), &b1.header().data(), &[genesis.header()])
+        .unwrap();
+    engine
+        .accept_linear_tip(
+            &U256::from(2u64),
+            &b2.header().data(),
+            &[genesis.header(), b1.header()],
+        )
+        .unwrap();
+    engine
+        .save_filter_range(1, 2, vec![(1, b1.hash()), (2, b2.hash())], rev)
+        .unwrap();
+    engine.index_matched_block(&b1.data()).unwrap();
+    assert_eq!(
+        live_cell_tx_hashes(&engine, &lock_a, ScriptType::Lock),
+        vec![tx_c1.hash()]
+    );
+    assert_eq!(
+        live_cell_tx_hashes(&engine, &type_t, ScriptType::Type),
+        vec![tx_c1.hash()]
+    );
+
+    // Indexing block 2 spends both C1 and intra-block C2 across Lock and Type indices.
+    engine.index_matched_block(&b2.data()).unwrap();
+    assert!(live_cell_tx_hashes(&engine, &lock_a, ScriptType::Lock).is_empty());
+    assert!(live_cell_tx_hashes(&engine, &type_t, ScriptType::Type).is_empty());
+
+    // Rolling back block 2 must restore pre-fork C1 in BOTH Lock and Type indices,
+    // must NOT resurrect intra-block C2, and must erase block 2's TxTypeScript entries.
+    engine.rollback_to_block(2).unwrap();
+    assert_eq!(
+        live_cell_tx_hashes(&engine, &lock_a, ScriptType::Lock),
+        vec![tx_c1.hash()]
+    );
+    assert_eq!(
+        live_cell_tx_hashes(&engine, &type_t, ScriptType::Type),
+        vec![tx_c1.hash()]
+    );
+
+    let type_scope = ScriptKey::new(&type_t, ScriptType::Type);
+    let mut tx_blocks = Vec::new();
+    let mut prefix = vec![KeyPrefix::TxTypeScript as u8];
+    prefix.extend_from_slice(&extract_raw_data(&type_t));
+    let snap = engine.backend().open_read_snapshot().unwrap();
+    snap.scan(
+        &IteratorStart::From(prefix.clone()),
+        IteratorDirection::Forward,
+        Some(&prefix),
+        &mut |key, _| {
+            let block_num =
+                u64::from_be_bytes(key[key.len() - 17..key.len() - 9].try_into().unwrap());
+            tx_blocks.push(block_num);
+            Ok(ScanControl::Continue)
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        tx_blocks,
+        vec![1],
+        "only block 1 tx history must survive rollback"
+    );
+    assert_eq!(
+        engine
+            .get_scripts()
+            .unwrap()
+            .into_iter()
+            .find(|s| ScriptKey::new(&s.script, s.script_type) == type_scope)
+            .unwrap()
+            .block_number,
+        1
+    );
+}
+
+#[test]
+fn save_filter_range_validation_and_obsolete_remainder_split() {
+    let (_dir, engine, genesis) = setup_engine();
+    let script = test_script(b"range-validation");
+    engine
+        .set_scripts(
+            vec![ScriptStatus {
+                script: script.clone(),
+                script_type: ScriptType::Lock,
+                block_number: 0,
+            }],
+            SetScriptsCommand::All,
+        )
+        .unwrap();
+
+    let mut parent = genesis.hash();
+    let mut recent = vec![genesis.header()];
+    let mut blocks = Vec::new();
+    for h in 1u64..=4 {
+        let b = build_block(h, parent, vec![tx_with_output(&script, 100 * h)]);
+        parent = b.hash();
+        engine
+            .accept_linear_tip(&U256::from(h), &b.header().data(), &recent)
+            .unwrap();
+        recent.push(b.header());
+        blocks.push(b);
+    }
+    let rev = engine.scripts_revision().unwrap();
+
+    // 1. Validation rejections: stale revision, beyond tip, unsorted/duplicate matches.
+    assert!(engine.save_filter_range(1, 2, vec![], rev + 1).is_err());
+    assert!(engine.save_filter_range(1, 5, vec![], rev).is_err());
+    assert!(engine
+        .save_filter_range(
+            1,
+            2,
+            vec![(2, blocks[1].hash()), (1, blocks[0].hash())],
+            rev
+        )
+        .is_err());
+    assert!(engine
+        .save_filter_range(
+            1,
+            2,
+            vec![(1, blocks[0].hash()), (2, blocks[0].hash())],
+            rev
+        )
+        .is_err());
+
+    // 2. Save current pending range [1, 4], then verify overlapping current range is rejected.
+    engine
+        .save_filter_range(
+            1,
+            4,
+            vec![
+                (1, blocks[0].hash()),
+                (3, blocks[2].hash()),
+                (4, blocks[3].hash()),
+            ],
+            rev,
+        )
+        .unwrap();
+    assert!(engine.save_filter_range(2, 2, vec![], rev).is_err());
+
+    // 3. Make [1, 4] obsolete via schedule_recheck(1), then partially replace [1, 2] with
+    //    an empty filter range: obsolete remainder [3, 4] (carrying matches 3 and 4) must remain!
+    engine.schedule_recheck(1).unwrap();
+    let new_rev = engine.scripts_revision().unwrap();
+    engine.save_filter_range(1, 2, vec![], new_rev).unwrap();
+
+    let remaining = engine
+        .earliest_pending_range()
+        .unwrap()
+        .expect("obsolete remainder [3, 4] must be preserved");
+    assert_eq!(remaining.start_number, 3);
+    assert_eq!(remaining.blocks_count, 2);
+    let heights: Vec<u64> = remaining.matches.iter().map(|m| m.block_number).collect();
+    assert_eq!(heights, vec![3, 4]);
+    assert!(
+        engine.cached_matches(&remaining).unwrap().is_none(),
+        "remainder inherits obsolete status until re-filtered"
+    );
+}
+
+#[test]
+fn query_snapshot_rejects_corrupted_meta_version_tip_mismatch_and_tx_position_mismatch() {
+    let (_dir, engine, genesis) = setup_engine();
+    let script = test_script(b"corrupt-check");
+    engine
+        .set_scripts(
+            vec![ScriptStatus {
+                script: script.clone(),
+                script_type: ScriptType::Lock,
+                block_number: 0,
+            }],
+            SetScriptsCommand::All,
+        )
+        .unwrap();
+    let tx1 = tx_with_output(&script, 500);
+    let b1 = build_block(1, genesis.hash(), vec![tx1.clone()]);
+    engine
+        .accept_linear_tip(&U256::from(1u64), &b1.header().data(), &[genesis.header()])
+        .unwrap();
+    let rev = engine.scripts_revision().unwrap();
+    engine
+        .save_filter_range(1, 1, vec![(1, b1.hash())], rev)
+        .unwrap();
+    engine.index_matched_block(&b1.data()).unwrap();
+
+    // 1. indexed_transaction rejects mismatched (number, index).
+    let scope = ScriptKey::new(&script, ScriptType::Lock);
+    {
+        let q = engine.open_query_snapshot(Some(&scope), false).unwrap();
+        let err = q.indexed_transaction(&tx1.hash(), 1, 99).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::CanonicalState {
+                kind: CanonicalStateErrorKind::RebuildRequired,
+                ..
+            }
+        ));
+    }
+
+    // 2. LAST_STATE vs CHAIN_INDEX_META.accepted_tip_hash mismatch -> RebuildRequired.
+    let original_meta = engine.meta().unwrap().unwrap();
+    let mut bad_tip_meta = original_meta.clone();
+    bad_tip_meta.accepted_tip_hash = [0xAA; 32];
+    engine
+        .backend()
+        .put(
+            super::types::chain_index_meta_key(),
+            super::types::encode_record(&bad_tip_meta).unwrap(),
+        )
+        .unwrap();
+    let err = engine
+        .open_query_snapshot(Some(&scope), false)
+        .err()
+        .unwrap();
+    assert!(matches!(
+        err,
+        Error::CanonicalState {
+            kind: CanonicalStateErrorKind::RebuildRequired,
+            ..
+        }
+    ));
+
+    // 3. Unsupported format_version -> RebuildRequired.
+    let mut bad_ver_meta = original_meta;
+    bad_ver_meta.format_version = CHAIN_INDEX_FORMAT_VERSION + 1;
+    engine
+        .backend()
+        .put(
+            super::types::chain_index_meta_key(),
+            super::types::encode_record(&bad_ver_meta).unwrap(),
+        )
+        .unwrap();
+    let err = engine
+        .open_query_snapshot(Some(&scope), false)
+        .err()
+        .unwrap();
+    assert!(matches!(
+        err,
+        Error::CanonicalState {
+            kind: CanonicalStateErrorKind::RebuildRequired,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn capacity_prefix_query_rejects_diverged_scripts_and_header_activity_gaps() {
+    let (_dir, engine, genesis) = setup_engine();
+    let base = test_script(b"wallet");
+    let sibling = test_script(b"wallet-extra");
+    engine
+        .set_scripts(
+            vec![
+                ScriptStatus {
+                    script: base.clone(),
+                    script_type: ScriptType::Lock,
+                    block_number: 0,
+                },
+                ScriptStatus {
+                    script: sibling.clone(),
+                    script_type: ScriptType::Lock,
+                    block_number: 0,
+                },
+            ],
+            SetScriptsCommand::All,
+        )
+        .unwrap();
+
+    let b1 = build_block(1, genesis.hash(), vec![tx_with_output(&base, 100)]);
+    let b2 = build_block(2, b1.hash(), vec![tx_with_output(&base, 200)]);
+    let b3 = build_block(3, b2.hash(), vec![tx_with_output(&sibling, 300)]);
+    engine
+        .accept_linear_tip(&U256::from(1u64), &b1.header().data(), &[genesis.header()])
+        .unwrap();
+    engine
+        .accept_linear_tip(
+            &U256::from(2u64),
+            &b2.header().data(),
+            &[genesis.header(), b1.header()],
+        )
+        .unwrap();
+    engine
+        .accept_linear_tip(
+            &U256::from(3u64),
+            &b3.header().data(),
+            &[genesis.header(), b1.header(), b2.header()],
+        )
+        .unwrap();
+    let rev = engine.scripts_revision().unwrap();
+    engine
+        .save_filter_range(1, 2, vec![(1, b1.hash()), (2, b2.hash())], rev)
+        .unwrap();
+    engine.index_matched_block(&b1.data()).unwrap();
+    engine.index_matched_block(&b2.data()).unwrap();
+
+    // 1. Diverge sibling cursor by adding a third prefix-sharing script starting at block 3
+    //    (base & sibling are at 2, while wallet-newer starts at 3).
+    let newer = test_script(b"wallet-newer");
+    engine
+        .set_scripts(
+            vec![ScriptStatus {
+                script: newer.clone(),
+                script_type: ScriptType::Lock,
+                block_number: 3,
+            }],
+            SetScriptsCommand::Partial,
+        )
+        .unwrap();
+    let base_scope = ScriptKey::new(&base, ScriptType::Lock);
+    let err = engine
+        .open_query_snapshot(Some(&base_scope), true)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(
+            err,
+            Error::CanonicalState {
+                kind: CanonicalStateErrorKind::RepairPending,
+                ..
+            }
+        ),
+        "diverged prefix-sharing scripts must not mix certified heights: {err}"
+    );
+
+    // 2. Remove wallet-newer so base & sibling align at lagging height 2 (< tip 3),
+    //    then delete BlockNumber(2) so header lookup falls back to height 1 while
+    //    indexed activity exists at height 2 -> must reject with Retry!
+    engine
+        .set_scripts(
+            vec![ScriptStatus {
+                script: newer,
+                script_type: ScriptType::Lock,
+                block_number: 0,
+            }],
+            SetScriptsCommand::Delete,
+        )
+        .unwrap();
+    // Before deleting BlockNumber(2), aligned prefix query succeeds bound to block 2.
+    {
+        let q = engine.open_query_snapshot(Some(&base_scope), true).unwrap();
+        let certified_num: u64 = q.certified_header().raw().number().unpack();
+        assert_eq!(certified_num, 2);
+    }
+    engine
+        .backend()
+        .delete(&Key::BlockNumber(2).into_vec())
+        .unwrap();
+    let err = engine
+        .open_query_snapshot(Some(&base_scope), true)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(
+            err,
+            Error::CanonicalState {
+                kind: CanonicalStateErrorKind::Retry,
+                ..
+            }
+        ),
+        "header fallback past indexed activity must fail closed with Retry: {err}"
+    );
+}
+
+#[test]
+fn legacy_v054_upgrade_recovers_after_crash_during_delete_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let genesis = ConsensusBuilder::default().build().genesis_block().clone();
+    let script_a = test_script(b"v054-crash-a");
+    let script_b = test_script(b"v054-crash-b");
+    let b1 = build_block(1, genesis.hash(), vec![tx_with_output(&script_a, 100)]);
+    let b2 = build_block(2, b1.hash(), vec![tx_with_output(&script_b, 200)]);
+
+    // Seed a legacy v0.5.4 DB layout (GENESIS_BLOCK + LAST_STATE + FILTER_SCRIPTS + stale derived cell + MATCHED_BLOCKS, no CHAIN_INDEX_META).
+    {
+        let storage = Storage::new(dir.path());
+        let engine = StorageEngine::open(storage.clone()).unwrap();
+        engine.init_genesis(&genesis.data()).unwrap();
+        engine
+            .accept_linear_tip(&U256::from(1u64), &b1.header().data(), &[genesis.header()])
+            .unwrap();
+        engine
+            .accept_linear_tip(
+                &U256::from(2u64),
+                &b2.header().data(),
+                &[genesis.header(), b1.header()],
+            )
+            .unwrap();
+        // Strip v0.6.0 metadata to simulate a v0.5.4 DB on disk.
+        storage
+            .delete(&super::types::chain_index_meta_key())
+            .unwrap();
+        let mut fs_a = Key::Meta(crate::storage::FILTER_SCRIPTS_KEY).into_vec();
+        fs_a.extend_from_slice(ScriptKey::new(&script_a, ScriptType::Lock).as_bytes());
+        storage.put(fs_a, 1u64.to_le_bytes().to_vec()).unwrap();
+        let mut fs_b = Key::Meta(crate::storage::FILTER_SCRIPTS_KEY).into_vec();
+        fs_b.extend_from_slice(ScriptKey::new(&script_b, ScriptType::Lock).as_bytes());
+        storage.put(fs_b, 2u64.to_le_bytes().to_vec()).unwrap();
+        // Plant a stale legacy cell that must be wiped by finish_pending_clear_locked.
+        storage
+            .put(
+                Key::CellLockScript(&script_a, 1, 0, 0).into_vec(),
+                vec![0xFF; 32],
+            )
+            .unwrap();
+    }
+
+    // Inject a crash during delete_prefix on the very first v0.6.0 startup.
+    let fault = FaultBackend::new(Storage::new(dir.path()));
+    fault.arm_delete_prefix_failure();
+    assert!(StorageEngine::open(fault).is_err());
+
+    // Reopen cleanly: startup must resume finish_pending_clear_locked, wipe stale cells,
+    // preserve both watched scripts & LAST_STATE, and allow full repair to Ready!
+    let recovered = StorageEngine::open(Storage::new(dir.path())).unwrap();
+    let meta = recovered.meta().unwrap().unwrap();
+    assert_eq!(meta.accepted_tip_number, 2);
+    assert!(matches!(
+        meta.state,
+        IndexState::Repairing {
+            needs_clear: false,
+            ..
+        }
+    ));
+    assert!(live_cell_tx_hashes(&recovered, &script_a, ScriptType::Lock).is_empty());
+    assert_eq!(recovered.get_scripts().unwrap().len(), 2);
+
+    // Complete repair: prove historical b1 via SendBlocksProof path, then re-index blocks 1 and 2.
+    let rev = recovered.scripts_revision().unwrap();
+    recovered
+        .save_filter_range(1, 2, vec![(1, b1.hash()), (2, b2.hash())], rev)
+        .unwrap();
+    assert!(
+        recovered.index_matched_block(&b1.data()).is_err(),
+        "historical block must be proved on current accepted chain before indexing"
+    );
+    recovered
+        .store_proved_header(
+            &HeaderWithExtension {
+                header: b1.header().data(),
+                extension: None,
+            },
+            &b2.header().data(),
+        )
+        .unwrap();
+    recovered.index_matched_block(&b1.data()).unwrap();
+    recovered.index_matched_block(&b2.data()).unwrap();
+
+    assert_eq!(recovered.meta().unwrap().unwrap().state, IndexState::Ready);
+    assert_eq!(
+        live_cell_tx_hashes(&recovered, &script_a, ScriptType::Lock).len(),
+        1
+    );
+    assert_eq!(
+        live_cell_tx_hashes(&recovered, &script_b, ScriptType::Lock).len(),
+        1
     );
 }
