@@ -55,12 +55,28 @@ impl IteratorStart {
 #[derive(Serialize, Deserialize, Debug)]
 /// Response of DbCommandRequest. For details, please refer to the doc of DbCommandRequest
 pub enum DbCommandResponse {
-    Read { values: Vec<Option<Vec<u8>>> },
+    Read {
+        values: Vec<Option<Vec<u8>>>,
+    },
     Put,
     Delete,
-    Iterator { kvs: Vec<KVPair> },
-    IteratorKey { keys: Vec<Vec<u8>> },
+    Iterator {
+        kvs: Vec<KVPair>,
+    },
+    IteratorKey {
+        keys: Vec<Vec<u8>>,
+    },
     Batch,
+    /// Bounded page returned by [`DbCommandRequest::ScanPage`].
+    /// Appended to preserve existing bincode response discriminants.
+    ScanPage {
+        kvs: Vec<KVPair>,
+        has_more: bool,
+    },
+    /// Confirms that [`InputCommand::BeginReadSnapshot`] opened a read-only transaction.
+    SnapshotReady,
+    /// Confirms that [`InputCommand::EndReadSnapshot`] closed the read-only transaction.
+    SnapshotClosed,
 }
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -107,6 +123,15 @@ pub enum DbCommandRequest {
         direction: IteratorDirection,
         limit: usize,
     },
+    /// Read one bounded page of key-value pairs within a read-only transaction.
+    /// Appended to preserve existing bincode command discriminants.
+    ScanPage {
+        start: IteratorStart,
+        direction: IteratorDirection,
+        prefix: Option<Vec<u8>>,
+        limit: usize,
+        max_bytes: usize,
+    },
 }
 #[repr(i32)]
 #[derive(Debug)]
@@ -125,11 +150,16 @@ pub enum InputCommand {
     /// Payload: None
     /// Note: There won't be a response for [`crate::InputCommand::Shutdown`]
     Shutdown = 3,
+    /// Open a read-only snapshot transaction held open across subsequent read
+    /// requests until [`crate::InputCommand::EndReadSnapshot`].
+    BeginReadSnapshot = 4,
+    /// Close the active read-only snapshot transaction.
+    EndReadSnapshot = 5,
     /// Used for response from take_while, not for users
     /// Payload: result of the call, in bool, bincode-encoded
     ResponseTakeWhile = 20,
     /// Used for response from filter_map, not for users
-    /// Payload: result of the call, in Option<Vec<u8>>, bincode-encoded
+    /// Payload: result of the call, in `Option<Vec<u8>>`, bincode-encoded
     ResponseFilterMap = 21,
 }
 
@@ -142,6 +172,8 @@ impl TryFrom<i32> for InputCommand {
             1 => Ok(Self::OpenDatabase),
             2 => Ok(Self::DbRequest),
             3 => Ok(Self::Shutdown),
+            4 => Ok(Self::BeginReadSnapshot),
+            5 => Ok(Self::EndReadSnapshot),
             20 => Ok(Self::ResponseTakeWhile),
             21 => Ok(Self::ResponseFilterMap),
             s => Err(anyhow!("Invalid command: {}", s)),
@@ -266,10 +298,24 @@ pub fn read_command_payload<T: DeserializeOwned>(
 /// before sending a checked command, so old workers cannot certify partial rows.
 pub const CHECKED_SCAN_WORKER_VERSION: u8 = 2;
 
+/// OpenDatabaseResponse capability version advertising `BeginReadSnapshot`,
+/// `EndReadSnapshot`, and `DbCommandRequest::ScanPage`.
+pub const READ_SNAPSHOT_WORKER_VERSION: u8 = 3;
+
 pub fn require_checked_scan_worker(version: u8) -> anyhow::Result<()> {
     if version < CHECKED_SCAN_WORKER_VERSION {
         anyhow::bail!(
             "database worker does not support checked scans; rebuild client and worker together"
+        );
+    }
+    Ok(())
+}
+
+/// Verify that the database worker advertises support for read snapshots.
+pub fn require_read_snapshot_worker(version: u8) -> anyhow::Result<()> {
+    if version < READ_SNAPSHOT_WORKER_VERSION {
+        anyhow::bail!(
+            "database worker does not support read snapshots; rebuild client and worker together"
         );
     }
     Ok(())

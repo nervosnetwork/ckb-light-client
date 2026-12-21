@@ -201,6 +201,57 @@ where
     Ok(result)
 }
 
+async fn scan_page(
+    store: &ObjectStore,
+    start: &IteratorStart,
+    direction: IteratorDirection,
+    prefix: Option<&[u8]>,
+    limit: usize,
+    max_bytes: usize,
+) -> anyhow::Result<(Vec<KVPair>, bool)> {
+    let mut kvs = Vec::new();
+    if limit == 0 {
+        return Ok((kvs, false));
+    }
+    let Some(mut cursor) = open_iterator(store, start, direction).await? else {
+        return Ok((kvs, false));
+    };
+    let mut bytes = 0usize;
+    loop {
+        if cursor
+            .key()
+            .map_err(|error| anyhow!("Failed to read cursor key: {error:?}"))?
+            .is_none()
+        {
+            return Ok((kvs, false));
+        }
+        let value = cursor
+            .value()
+            .map_err(|error| anyhow!("Failed to read cursor value: {error:?}"))?
+            .ok_or_else(|| anyhow!("Cursor key has no value"))?;
+        let row: KVPair = serde_wasm_bindgen::from_value(value)
+            .map_err(|error| anyhow!("Failed to decode cursor row: {error:?}"))?;
+        if let Some(prefix) = prefix {
+            if !row.key.starts_with(prefix) {
+                return Ok((kvs, false));
+            }
+        }
+        let row_bytes = row.key.len().saturating_add(row.value.len());
+        if !kvs.is_empty() && bytes.saturating_add(row_bytes) > max_bytes {
+            return Ok((kvs, true));
+        }
+        bytes = bytes.saturating_add(row_bytes);
+        kvs.push(row);
+        if kvs.len() == limit {
+            return Ok((kvs, true));
+        }
+        cursor
+            .next(None)
+            .await
+            .map_err(|error| anyhow!("Failed to advance cursor: {error:?}"))?;
+    }
+}
+
 pub(crate) async fn handle_db_command<F, FnFilterMap, FnFilterMapOutput>(
     db: &Database,
     store_name: &str,
@@ -230,7 +281,8 @@ where
             DbCommandRequest::Iterator { .. }
             | DbCommandRequest::IteratorKey { .. }
             | DbCommandRequest::CheckedIterator { .. }
-            | DbCommandRequest::LegacyIterator { .. } => TransactionMode::ReadOnly,
+            | DbCommandRequest::LegacyIterator { .. }
+            | DbCommandRequest::ScanPage { .. } => TransactionMode::ReadOnly,
             DbCommandRequest::Read { .. } => TransactionMode::ReadOnly,
             DbCommandRequest::Put { .. } | DbCommandRequest::Delete { .. } => {
                 TransactionMode::ReadWrite
@@ -356,6 +408,25 @@ where
             .await
             .with_context(|| anyhow!("Failed to collect iterator keys"))?;
             DbCommandResponse::IteratorKey { keys }
+        }
+        DbCommandRequest::ScanPage {
+            start,
+            direction,
+            prefix,
+            limit,
+            max_bytes,
+        } => {
+            let (kvs, has_more) = scan_page(
+                &store,
+                &start,
+                direction,
+                prefix.as_deref(),
+                limit,
+                max_bytes,
+            )
+            .await
+            .with_context(|| anyhow!("Failed to scan page"))?;
+            DbCommandResponse::ScanPage { kvs, has_more }
         }
     };
     if let Some(tran) = tran {

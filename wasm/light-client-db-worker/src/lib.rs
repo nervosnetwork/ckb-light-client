@@ -1,14 +1,17 @@
 use std::cell::RefCell;
 use std::str::FromStr;
 
-use db::{handle_db_command, open_database};
-use idb::{Database, Transaction};
-use light_client_db_common::{read_command_payload, write_command_with_payload, DbCommandRequest};
-use light_client_db_common::{InputCommand, OutputCommand};
+use idb::{Database, Transaction, TransactionMode, TransactionResult};
+use light_client_db_common::{
+    read_command_payload, write_command_with_payload, DbCommandRequest, DbCommandResponse,
+    InputCommand, OutputCommand,
+};
 use log::{debug, info};
-use util::{wait_for_command, wait_for_command_sync};
 use wasm_bindgen::{prelude::wasm_bindgen, JsCast, JsValue};
 use web_sys::js_sys::{Int32Array, SharedArrayBuffer, Uint8Array};
+
+use db::{handle_db_command, open_database};
+use util::{wait_for_command, wait_for_command_sync};
 
 mod db;
 mod util;
@@ -79,7 +82,7 @@ pub async fn main_loop(log_level: &str) {
                         db = Some(o);
                         write_command_with_payload(
                             OutputCommand::OpenDatabaseResponse as i32,
-                            light_client_db_common::CHECKED_SCAN_WORKER_VERSION,
+                            light_client_db_common::READ_SNAPSHOT_WORKER_VERSION,
                             &output_i32_arr,
                             &output_u8_arr,
                         )
@@ -149,6 +152,8 @@ pub async fn main_loop(log_level: &str) {
                                     s @ (InputCommand::Waiting
                                     | InputCommand::OpenDatabase
                                     | InputCommand::Shutdown
+                                    | InputCommand::BeginReadSnapshot
+                                    | InputCommand::EndReadSnapshot
                                     | InputCommand::ResponseTakeWhile) => {
                                         log::warn!(
                                             "Unreachable branch at light-client-db-worker: {:?}",
@@ -236,9 +241,150 @@ pub async fn main_loop(log_level: &str) {
                     .unwrap(),
                 };
             }
+            InputCommand::BeginReadSnapshot => {
+                let db = db.as_ref().expect("Database not opened yet");
+                let tran = match db.transaction(&[STORE_NAME], TransactionMode::ReadOnly) {
+                    Ok(tran) => tran,
+                    Err(err) => {
+                        write_command_with_payload(
+                            OutputCommand::Error as i32,
+                            format!("Failed to create read snapshot transaction: {err:?}"),
+                            &output_i32_arr,
+                            &output_u8_arr,
+                        )
+                        .unwrap();
+                        continue;
+                    }
+                };
+                let store = match tran.object_store(STORE_NAME) {
+                    Ok(store) => store,
+                    Err(err) => {
+                        if let Ok(tran) = tran.abort() {
+                            let _ = tran.await;
+                        }
+                        write_command_with_payload(
+                            OutputCommand::Error as i32,
+                            format!("Unable to find store {STORE_NAME}: {err:?}"),
+                            &output_i32_arr,
+                            &output_u8_arr,
+                        )
+                        .unwrap();
+                        continue;
+                    }
+                };
+                write_command_with_payload(
+                    OutputCommand::DbResponse as i32,
+                    DbCommandResponse::SnapshotReady,
+                    &output_i32_arr,
+                    &output_u8_arr,
+                )
+                .unwrap();
+
+                let mut shutdown_requested = false;
+                loop {
+                    let snapshot_cmd =
+                        wait_for_command_sync(&input_i32_arr, InputCommand::Waiting).unwrap();
+                    input_i32_arr.set_index(0, InputCommand::Waiting as i32);
+                    match snapshot_cmd {
+                        InputCommand::DbRequest => {
+                            let db_cmd: DbCommandRequest =
+                                read_command_payload(&input_i32_arr, &input_u8_arr).unwrap();
+                            let response = match db_cmd {
+                                DbCommandRequest::Read { .. }
+                                | DbCommandRequest::ScanPage { .. } => {
+                                    handle_db_command(
+                                        db,
+                                        STORE_NAME,
+                                        db_cmd,
+                                        |_| panic!("Can't call take while in read snapshot"),
+                                        |_, _, _| async {
+                                            panic!("Can't call filter map in read snapshot")
+                                        },
+                                        Some(store.clone()),
+                                    )
+                                    .await
+                                }
+                                _ => Err(anyhow::anyhow!(
+                                    "Read snapshot only supports Read and ScanPage commands"
+                                )),
+                            };
+                            match response {
+                                Ok(resp) => write_command_with_payload(
+                                    OutputCommand::DbResponse as i32,
+                                    &resp,
+                                    &output_i32_arr,
+                                    &output_u8_arr,
+                                )
+                                .unwrap(),
+                                Err(err) => write_command_with_payload(
+                                    OutputCommand::Error as i32,
+                                    format!("{err:?}"),
+                                    &output_i32_arr,
+                                    &output_u8_arr,
+                                )
+                                .unwrap(),
+                            }
+                        }
+                        InputCommand::EndReadSnapshot => break,
+                        InputCommand::Shutdown => {
+                            shutdown_requested = true;
+                            break;
+                        }
+                        InputCommand::Waiting
+                        | InputCommand::OpenDatabase
+                        | InputCommand::BeginReadSnapshot
+                        | InputCommand::ResponseTakeWhile
+                        | InputCommand::ResponseFilterMap => {
+                            log::warn!(
+                                "Unexpected command during read snapshot: {:?}",
+                                snapshot_cmd
+                            );
+                            write_command_with_payload(
+                                OutputCommand::Error as i32,
+                                format!(
+                                    "Unexpected command during read snapshot: {:?}",
+                                    snapshot_cmd
+                                ),
+                                &output_i32_arr,
+                                &output_u8_arr,
+                            )
+                            .unwrap();
+                            continue;
+                        }
+                    }
+                }
+                if shutdown_requested {
+                    break;
+                }
+                match tran.await {
+                    Ok(TransactionResult::Committed) => write_command_with_payload(
+                        OutputCommand::DbResponse as i32,
+                        DbCommandResponse::SnapshotClosed,
+                        &output_i32_arr,
+                        &output_u8_arr,
+                    )
+                    .unwrap(),
+                    Ok(TransactionResult::Aborted) => write_command_with_payload(
+                        OutputCommand::Error as i32,
+                        "Read snapshot transaction aborted".to_string(),
+                        &output_i32_arr,
+                        &output_u8_arr,
+                    )
+                    .unwrap(),
+                    Err(err) => write_command_with_payload(
+                        OutputCommand::Error as i32,
+                        format!("Read snapshot transaction failed: {err:?}"),
+                        &output_i32_arr,
+                        &output_u8_arr,
+                    )
+                    .unwrap(),
+                }
+            }
             InputCommand::Shutdown => break,
             InputCommand::Waiting => continue,
-            InputCommand::ResponseTakeWhile | InputCommand::ResponseFilterMap => unreachable!(),
+            InputCommand::EndReadSnapshot
+            | InputCommand::ResponseTakeWhile
+            | InputCommand::ResponseFilterMap => unreachable!(),
         }
     }
     info!("Db worker main loop exited");

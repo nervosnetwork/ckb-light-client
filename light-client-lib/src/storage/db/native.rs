@@ -1,7 +1,5 @@
-use super::super::backend::{BatchWriter, FilterMapFn, StorageBackend, TakeWhileFn};
-use super::super::storage_trait::LightClientStorage;
-use super::iterator::{IteratorDirection, IteratorStart, KVPair};
-use crate::error::Result;
+use std::{path::Path, sync::Arc};
+
 use ckb_types::{
     core::{
         cell::{CellMeta, CellProvider, CellStatus},
@@ -15,7 +13,13 @@ use rocksdb::{
     prelude::{Get, Iterate, Open, Put, WriteOps},
     Direction, IteratorMode, Options, Snapshot, WriteBatch, DB,
 };
-use std::{path::Path, sync::Arc};
+
+use super::super::backend::{
+    BatchWriter, FilterMapFn, ReadSnapshot, ScanControl, ScanVisitor, StorageBackend, TakeWhileFn,
+};
+use super::super::storage_trait::LightClientStorage;
+use super::iterator::{IteratorDirection, IteratorStart, KVPair};
+use crate::error::Result;
 
 impl From<IteratorDirection> for Direction {
     fn from(dir: IteratorDirection) -> Self {
@@ -82,20 +86,70 @@ impl BatchWriter for Batch {
     }
 }
 
+struct RocksDbReadSnapshot<'a> {
+    snapshot: Snapshot<'a>,
+}
+
+impl ReadSnapshot for RocksDbReadSnapshot<'_> {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.snapshot
+            .get(key)
+            .map(|value| value.map(|bytes| bytes.to_vec()))
+            .map_err(Into::into)
+    }
+
+    fn scan(
+        &self,
+        start: &IteratorStart,
+        direction: IteratorDirection,
+        prefix: Option<&[u8]>,
+        visitor: &mut ScanVisitor<'_>,
+    ) -> Result<()> {
+        let mut iterator = self.snapshot.raw_iterator();
+        match direction {
+            IteratorDirection::Forward => iterator.seek(start.key()),
+            IteratorDirection::Reverse => iterator.seek_for_prev(start.key()),
+        }
+        loop {
+            if !iterator.valid() {
+                // Invalid means either exhaustion or a read failure, including
+                // a failure on the previous advance after visiting rows.
+                iterator.status()?;
+                break;
+            }
+            let key = iterator.key().expect("valid iterator has a key");
+            let value = iterator.value().expect("valid iterator has a value");
+            if !(start.should_skip_first() && key == start.key()) {
+                if let Some(prefix) = prefix {
+                    if !key.starts_with(prefix) {
+                        break;
+                    }
+                }
+                if matches!(visitor(key, value)?, ScanControl::Break) {
+                    break;
+                }
+            }
+            match direction {
+                IteratorDirection::Forward => iterator.next(),
+                IteratorDirection::Reverse => iterator.prev(),
+            }
+        }
+        Ok(())
+    }
+}
+
 // Implementation of StorageBackend trait for RocksDB
 impl StorageBackend for Storage {
     type Batch = Batch;
 
     fn get_many(&self, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
-        let snapshot = self.snapshot();
-        keys.iter()
-            .map(|key| {
-                snapshot
-                    .get(key)
-                    .map(|value| value.map(|bytes| bytes.to_vec()))
-                    .map_err(Into::into)
-            })
-            .collect()
+        self.open_read_snapshot()?.get_many(keys)
+    }
+
+    fn open_read_snapshot(&self) -> Result<Box<dyn ReadSnapshot + '_>> {
+        Ok(Box::new(RocksDbReadSnapshot {
+            snapshot: self.snapshot(),
+        }))
     }
 
     fn try_collect_iterator(
