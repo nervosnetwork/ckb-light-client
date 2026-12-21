@@ -167,7 +167,8 @@ impl FilterProtocol {
             debug!("found best proved peer {}", peer);
 
             let mut matched_blocks = self.peers.matched_blocks().write().await;
-            match crate::storage::canonical::coverage::prepare(&self.storage) {
+            let engine = self.storage.engine();
+            match engine.prepare_earliest_range() {
                 Ok(true) => {
                     self.peers.clear_matched_blocks(&mut matched_blocks);
                     let rewind = self.storage.get_min_filtered_block_number();
@@ -181,7 +182,7 @@ impl FilterProtocol {
                     return;
                 }
             }
-            if let Some(db_matched_blocks) = self.storage.get_earliest_matched_blocks() {
+            if let Ok(Some(db_matched_blocks)) = engine.earliest_pending_range() {
                 debug!(
                     "try recover matched blocks from storage, start_number={}, \
                              blocks_count={}, matched_count: {}",
@@ -203,10 +204,7 @@ impl FilterProtocol {
                         .peers
                         .matched_hash_unavailable(&self.storage.get_tip_header(), &matched_blocks)
                 {
-                    if let Err(error) = crate::storage::canonical::coverage::recheck(
-                        &self.storage,
-                        db_matched_blocks.start_number,
-                    ) {
+                    if let Err(error) = engine.schedule_recheck(db_matched_blocks.start_number) {
                         warn!("unavailable filter match recheck paused: {error}");
                         return;
                     }
@@ -224,11 +222,10 @@ impl FilterProtocol {
                     // is complete. Restore every persisted match, including misses.
                     self.peers.add_matched_blocks(
                         &mut matched_blocks,
-                        crate::storage::canonical::coverage::restorable_blocks(
-                            &self.storage,
-                            &db_matched_blocks,
-                        )
-                        .expect("restore verified filter positions"),
+                        engine
+                            .cached_matches(&db_matched_blocks)
+                            .expect("restore verified filter positions")
+                            .expect("current verified filter positions"),
                     );
                     let tip_header = self.storage.get_tip_header();
                     prove_or_download_matched_blocks(

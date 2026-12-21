@@ -196,8 +196,9 @@ impl BlockFilterRpc for BlockFilterRpcImpl {
         scripts: Vec<ScriptStatus>,
         command: Option<SetScriptsCommand>,
     ) -> Result<()> {
-        self.chain_service.set_scripts(scripts, command);
-        Ok(())
+        self.chain_service
+            .try_set_scripts(scripts, command)
+            .map_err(|error| QueryError(error).into())
     }
 
     fn get_scripts(&self) -> Result<Vec<ScriptStatus>> {

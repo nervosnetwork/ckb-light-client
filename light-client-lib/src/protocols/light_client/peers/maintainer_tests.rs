@@ -12,15 +12,11 @@ async fn maintainer_matched_block_reorg_reaches_idle_scheduler_and_download() {
     let hash = f.block.hash();
     // The integrated scheduler restores this cache from validated durable
     // coverage, so seed the fixture through the same production writer.
-    let revision = crate::storage::canonical::coverage::scripts_revision(&f.storage).unwrap();
-    crate::storage::canonical::coverage::save_filters(
-        &f.storage,
-        1,
-        1,
-        vec![(1, hash.clone())],
-        revision,
-    )
-    .unwrap();
+    let engine = f.storage.engine();
+    let revision = engine.scripts_revision().unwrap();
+    engine
+        .save_filter_range(1, 1, vec![(1, hash.clone())], revision)
+        .unwrap();
     f.protocol
         .notify(f.context.context(), GET_IDLE_BLOCKS_TOKEN)
         .await;
@@ -816,8 +812,7 @@ async fn wo48_valid_matched_proof_from_before_script_change_does_not_ban_peer() 
     use super::{faketime, Captured, Fixture, Kind, START};
     use crate::protocols::light_client::constant::GET_IDLE_BLOCKS_TOKEN;
     use crate::storage::{
-        canonical::coverage, LightClientStorage, ScriptStatus, ScriptType, SetScriptsCommand,
-        StorageBackend,
+        LightClientStorage, ScriptStatus, ScriptType, SetScriptsCommand, StorageBackend,
     };
     use ckb_types::{
         packed,
@@ -839,8 +834,11 @@ async fn wo48_valid_matched_proof_from_before_script_change_does_not_ban_peer() 
         }],
         SetScriptsCommand::All,
     );
-    let revision_a = coverage::scripts_revision(&f.storage).unwrap();
-    coverage::save_filters(&f.storage, 1, 1, vec![(1, hash.clone())], revision_a).unwrap();
+    let engine = f.storage.engine();
+    let revision_a = engine.scripts_revision().unwrap();
+    engine
+        .save_filter_range(1, 1, vec![(1, hash.clone())], revision_a)
+        .unwrap();
 
     f.protocol
         .notify(f.context.context(), GET_IDLE_BLOCKS_TOKEN)
@@ -868,16 +866,17 @@ async fn wo48_valid_matched_proof_from_before_script_change_does_not_ban_peer() 
         }],
         SetScriptsCommand::All,
     );
-    let revision_b = coverage::scripts_revision(&f.storage).unwrap();
-    coverage::save_filters(
-        &f.storage,
-        2,
-        1,
-        vec![(2, f.wire.header().calc_header_hash())],
-        revision_b,
-    )
-    .unwrap();
-    let range_b_key = coverage::key(2);
+    let revision_b = f.storage.engine().scripts_revision().unwrap();
+    f.storage
+        .engine()
+        .save_filter_range(
+            2,
+            1,
+            vec![(2, f.wire.header().calc_header_hash())],
+            revision_b,
+        )
+        .unwrap();
+    let range_b_key = crate::storage::engine::types::pending_range_key(2);
     let range_b_before = StorageBackend::get(&f.storage, range_b_key.clone())
         .unwrap()
         .expect("durable range B");

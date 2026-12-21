@@ -105,7 +105,7 @@ try {
   results.persistence = JSON.stringify(results.initial.cells) === JSON.stringify(results.reopened.cells) && results.initial.capacity === results.reopened.capacity;
   results.assertions.push({ name:'state persists after worker restart', passed:results.persistence });
 
-  // With no peers, registration updates cannot certify coverage beyond genesis.
+  // With no peers, registration updates cannot advance cursors past authenticated coverage (#315/#322).
   results.stage = 'script batch controls';
   const [first, second] = scripts;
   const status = (script, height) => ({ script, scriptType:'lock', blockNumber:BigInt(height) });
@@ -116,16 +116,35 @@ try {
     const wanted = normalize(expected);
     results.assertions.push({ name, passed:JSON.stringify(actual) === JSON.stringify(wanted), expected:wanted, actual });
   }
-  await checkScripts('replace catalog with one script', [status(first, 12)],
+  async function checkScriptsRejected(name, entries, command, expected) {
+    let rejected = false;
+    try {
+      await client.setScripts(entries, command);
+    } catch {
+      rejected = true;
+    }
+    const actual = normalize(await client.getScripts());
+    const wanted = normalize(expected);
+    results.assertions.push({
+      name,
+      passed: rejected && JSON.stringify(actual) === JSON.stringify(wanted),
+      rejected,
+      expected: wanted,
+      actual,
+    });
+  }
+  await checkScriptsRejected('reject advancing registered script cursor forward', [status(first, 12)],
+    LightClientSetScriptsCommand.All, scripts.map(s => status(s, 0)));
+  await checkScriptsRejected('reject conflicting duplicate script heights', [status(first, 0), status(first, 1)],
+    LightClientSetScriptsCommand.Partial, scripts.map(s => status(s, 0)));
+  await checkScripts('replace catalog with one script', [status(first, 0)],
     LightClientSetScriptsCommand.All, [status(first, 0)]);
-  await checkScripts('replace catalog with both scripts', [status(first,13), status(second,0)],
-    LightClientSetScriptsCommand.All, [status(first,0), status(second,0)]);
-  await checkScripts('repeated puts preserve authenticated cursors', [status(first,21), status(first,22)],
-    LightClientSetScriptsCommand.Partial, [status(first,0), status(second,0)]);
-  await checkScripts('interleaved script updates', [status(first,31), status(second,41), status(first,32), status(second,42)],
-    LightClientSetScriptsCommand.Partial, [status(first,0), status(second,0)]);
-  await checkScripts('delete selected script', [status(first,32)],
-    LightClientSetScriptsCommand.Delete, [status(second,0)]);
+  await checkScripts('replace catalog with both scripts', [status(first, 0), status(second, 0)],
+    LightClientSetScriptsCommand.All, [status(first, 0), status(second, 0)]);
+  await checkScripts('repeated identical puts preserve authenticated cursors', [status(first, 0), status(first, 0)],
+    LightClientSetScriptsCommand.Partial, [status(first, 0), status(second, 0)]);
+  await checkScripts('delete selected script', [status(first, 0)],
+    LightClientSetScriptsCommand.Delete, [status(second, 0)]);
   await client.stop();
   client = null;
   results.stage = 'script controls restart';

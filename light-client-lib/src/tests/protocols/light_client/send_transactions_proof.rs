@@ -188,12 +188,17 @@ async fn test_send_txs_proof_ok() {
     let block = snapshot.get_block_by_number(block_numbers[0]).unwrap();
     let tx_hash = &tx_hashes[0];
     let saved = || {
-        crate::storage::canonical::transaction(storage, tx_hash)
+        storage
+            .engine()
+            .canonical_transaction(tx_hash)
             .unwrap()
             .unwrap()
     };
     assert_eq!(saved().index, u32::MAX);
-    crate::storage::canonical::queue_ordinal_body(storage, &block.header().data()).unwrap();
+    storage
+        .engine()
+        .queue_ordinal_body(&block.header().data())
+        .unwrap();
     let request = packed::GetTransactionsProof::new_builder()
         .last_hash(storage.get_tip_header().calc_header_hash())
         .tx_hashes(
